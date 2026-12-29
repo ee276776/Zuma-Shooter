@@ -323,7 +323,7 @@ function createEngine(cls: ClassId, chapter: number, baseAttackLv: number): Engi
     kinds.push(kind);
     let hp = segmentHp(chapter, i, total);
     if (kind === "steel") hp = Math.round(hp * 0.55);
-    if (kind === "demon") hp = Math.round(hp * 3.1);
+    if (kind === "demon") hp = Math.round(hp * 2.2); // curve is much thicker now; 3.1x would be a wall
     baseHps.push(hp);
   }
   const factors: number[] = [];
@@ -412,7 +412,11 @@ function currentAttack(e: Engine): number {
  *  flying sword into a wide horizontal sword-qi crescent; each further
  *  enhancement widens the crescent and raises the side damage, and the
  *  third evolves it into the biggest crescent. */
-const SWORD_DMG = [1, 1.2, 1.45, 1.9];
+// Trimmed from [1, 1.2, 1.45, 1.9] / splash [0, .35, .5, .6]: swordsman
+// DPS ran 1.25–2x the other classes and pinned the dragon at spawn even
+// on the thickened HP curve. Rules unchanged (wide crescent, always 3
+// segments, multi splits); only the numbers came down.
+const SWORD_DMG = [1, 1.15, 1.35, 1.7];
 const SWORD_RADIUS = [8, 26, 34, 42];
 /** Crescent half-width in px by enhancement level (drawn width = 2x):
  *  Lv1 ~88px, Lv2 ~112px, Lv3 ~140px across — always spanning at
@@ -424,7 +428,7 @@ const SWORD_QI_HALF_WIDTH = [0, 44, 56, 70];
  *  across a break in the chain. Multi-shot splits into that many
  *  separate crescents, each sweeping its own three segments. */
 const SWORD_QI_SPLASH_TARGETS = 2;
-const SWORD_QI_SPLASH_MUL = [0, 0.35, 0.5, 0.6];
+const SWORD_QI_SPLASH_MUL = [0, 0.2, 0.3, 0.4];
 const SWORD_QI_SPLASH_MAX_DIST = 170;
 function basicRadius(e: Engine): number {
   if (e.cls === "swordsman") return SWORD_RADIUS[e.build.swordLv] ?? 8;
@@ -655,6 +659,11 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
       retreatBefore.set(ahead.dragon, ahead.index);
     }
   }
+  // Higher level = faster dragons: chapter base speed (chapterInfo)
+  // plus +1.35 per battle level gained this run, so the feed-in rate
+  // keeps pace with talent-driven kill rate instead of the dragon
+  // being eaten back and pinned at the spawn point.
+  const dragonSpeed = info.speed + 1.35 * (e.battleLv - 1);
   for (const seg of alive) {
     const slowed = e.time < seg.slowUntil ? 0.5 : 1;
     const retreatIdx = retreatBefore.get(seg.dragon);
@@ -665,7 +674,7 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
     ) {
       seg.s -= 62 * dt;
     } else {
-      seg.s += info.speed * slowed * dt;
+      seg.s += dragonSpeed * slowed * dt;
     }
   }
   // No overlap and no merging: within a dragon a segment never passes
@@ -832,7 +841,7 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
         .slice(0, SWORD_QI_SPLASH_TARGETS);
       for (const o of others) {
         p.hit.add(o.seg.id);
-        damageSegment(e, o.seg, hitDmg * (SWORD_QI_SPLASH_MUL[e.build.swordLv] ?? 0.35));
+        damageSegment(e, o.seg, hitDmg * (SWORD_QI_SPLASH_MUL[e.build.swordLv] ?? 0.2));
       }
       burst(e, tp.x, tp.y, "#f87171", 6);
     }
@@ -2166,7 +2175,7 @@ export function App() {
         </p>
         {cls.evolves && (
           <p>
-            <b className="text-red-300">基礎進化</b>：戰鬥中抽到「飛劍強化」一次，飛劍就變寬幅劍氣，每發橫掃 3 段（主目標全傷、另外兩段 35%→50%→60% 傷害），強化越多次橫幅越寬、第三次進化大劍氣；多重一樣分裂成多道劍氣，彈跳／加傷害都保留。唯一有基礎進化的職業。
+            <b className="text-red-300">基礎進化</b>：戰鬥中抽到「飛劍強化」一次，飛劍就變寬幅劍氣，每發橫掃 3 段（主目標全傷、另外兩段 20%→30%→40% 傷害），強化越多次橫幅越寬、第三次進化大劍氣；多重一樣分裂成多道劍氣，彈跳／加傷害都保留。唯一有基礎進化的職業。
           </p>
         )}
         <p className="text-[var(--dim)]">
@@ -2228,7 +2237,7 @@ export function App() {
         )}
       </div>
 
-      <h2 className="mt-5 text-lg font-black">章節（一局約 5 分鐘）</h2>
+      <h2 className="mt-5 text-lg font-black">章節（一局約 5~6 分鐘）</h2>
       <div className="mt-2 grid grid-cols-4 gap-2">
         {chapterButtons.map((ch) => {
           const locked = ch > maxChapter;
@@ -2263,7 +2272,7 @@ export function App() {
           <section>
             <h3 className="font-black text-[var(--text)]">目標與操作</h3>
             <ul className="list-disc pl-5">
-              <li>拖動移動角色（鍵盤左右也可），自動朝上射擊；龍頭碰到防線就輸，清完所有龍獲勝。一局約 5 分鐘。</li>
+              <li>拖動移動角色（鍵盤左右也可），自動朝上射擊；龍頭碰到防線就輸，清完所有龍獲勝。一局約 5~6 分鐘。章節越高、戰鬥等級越高，龍移動越快，後段血量也大幅變厚，不會被堵在出生點。</li>
               <li>多條單色龍依序進場，每條都有自己的頭、身、尾，顏色不相連。每段血量隨機波動，有低血段也有高血段，整體越後面越厚、同章總量維持平衡。打中間段會讓該龍前段後退，爭取時間。</li>
               <li>綠球 +1／+2、紅球 -1 掛在龍身上：打死那一段後球會往下掉，移動角色接住才生效——接住綠球本局攻擊增加，碰到紅球攻擊減少，躲開紅球就不扣；球落地沒接住就消失。攻擊加成有上限，不會無限膨脹。</li>
             </ul>
@@ -2272,7 +2281,7 @@ export function App() {
             <h3 className="font-black text-[var(--text)]">兩種天賦</h3>
             <ul className="list-disc pl-5">
               <li><b>基礎天賦（局外・永久）</b>：用星星升攻擊強化，每級初始攻擊 +14%，沒有減少冷卻。通關得星星，首次通關最多，重打也有少量，失敗依擊殺給少量。</li>
-              <li><b>戰鬥天賦（局內・每局重選）</b>：打死一定數量升等（第一次 6 隻，之後越來越多），戰鬥暫停三選一，可重抽一次。一局約升 15 等。</li>
+              <li><b>戰鬥天賦（局內・每局重選）</b>：打死一定數量升等（第一次 6 隻，之後越來越多），戰鬥暫停三選一，可重抽一次。一局約升 13 等。</li>
               <li>通用：多重（2／3／4 發）、彈跳、貫穿、攻擊 +25%、射速 +18%、暴擊 +12%。</li>
               <li>技能加強（傷害／範圍／冷卻）必須先取得該技能，之後升等才會出現。除基本攻擊外技能都有冷卻、不能連放，升等可能抽到減少冷卻。</li>
             </ul>
@@ -2282,14 +2291,14 @@ export function App() {
             <ul className="list-disc pl-5">
               <li><b>弓箭手</b>：箭雨（冷卻 12 秒，怪物密集區持續降箭）；大招暴風箭（冷卻 26 秒，正前方一整條大範圍，點按鈕釋放）。</li>
               <li><b>槍手</b>：基礎單一手槍；手榴彈（冷卻 10 秒，扔向隨機有怪處，單發範圍高傷害）；狙擊槍（冷卻 9 秒，單一直線高傷害但很細）；大招飛行機器人（冷卻 34 秒，召喚兩台持續機槍掃射約 12 秒）。</li>
-              <li><b>修仙劍客</b>：基礎飛劍，抽到「飛劍強化」一次就變寬幅劍氣、每發橫掃 3 段（主目標全傷、另外兩段 35%→50%→60%），強化越多次橫幅越寬、第三次進化大劍氣，多重一樣分裂成多道劍氣（彈跳／加傷害保留，唯一基礎進化）；萬劍訣（冷卻 12 秒，持續降下大量飛劍）；大招天劍（冷卻 26 秒，較粗單一直線高傷害）。</li>
+              <li><b>修仙劍客</b>：基礎飛劍，抽到「飛劍強化」一次就變寬幅劍氣、每發橫掃 3 段（主目標全傷、另外兩段 20%→30%→40%），強化越多次橫幅越寬、第三次進化大劍氣，多重一樣分裂成多道劍氣（彈跳／加傷害保留，唯一基礎進化）；萬劍訣（冷卻 12 秒，持續降下大量飛劍）；大招天劍（冷卻 26 秒，較粗單一直線高傷害）。</li>
             </ul>
           </section>
           <section>
             <h3 className="font-black text-[var(--text)]">特殊龍段</h3>
             <ul className="list-disc pl-5">
               <li>鋼鐵龍段（中段後出現，灰色調＋🛡）：普通攻擊只剩 1/4 傷害且擋下彈道（貫穿／彈跳也停），技能可全額傷害。</li>
-              <li>惡魔龍段（後段出現，紅色調＋😈）：血量約 3 倍，會預警紅線後射火球；躲開紅線，被打中攻擊遞減（-1、-2、-3…）並短暫停火。</li>
+              <li>惡魔龍段（後段出現，紅色調＋😈）：血量約 2.2 倍，會預警紅線後射火球；躲開紅線，被打中攻擊遞減（-1、-2、-3…）並短暫停火。</li>
             </ul>
           </section>
           <section>

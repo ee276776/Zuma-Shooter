@@ -124,20 +124,36 @@ export function chapterInfo(chapter: number): ChapterInfo {
   const ch = Math.max(1, chapter);
   return {
     chapter: ch,
-    segments: Math.min(560, 410 + ch * 20),
-    baseHp: Math.round(119 * Math.pow(1.25, ch - 1)), // HP scaled with the 1.75x fire-rate raise: same ~5min run, dragon still reaches mid-path
-    speed: 24 + Math.min(10, ch * 0.8),
+    // ~330 segments in ch1: with the old 430 the chain's feed-in time
+    // alone (chain length / dragon speed) locked a run at ~9.5 minutes
+    // and the head got eaten back to the spawn point ("堵出生點").
+    segments: Math.min(420, 315 + ch * 12),
+    // Linear HP growth matching the linear base-talent multiplier, so
+    // higher chapters stay clearable with the stars they award.
+    baseHp: Math.round(119 * (1 + 0.1 * (ch - 1))),
+    // Higher chapter = faster dragons (plus an in-run ramp per battle
+    // level in stepEngine): feed rate must keep up with kill rate or
+    // the dragon gets pinned at the spawn point.
+    speed: Math.min(29, 23.5 + ch * 0.8),
     firstClearStars: 26 + ch * 6,
     replayStars: 8 + ch,
   };
 }
 
-/** HP of segment `index` (0 = head) in a chapter: ramps toward the tail
- *  in step with the battle talents the player picks up along the way. */
+/** HP of segment `index` (0 = head) in a chapter: 1 + 5t + 11t².
+ *  Above the old linear ramp (1 + 4.8t) at every point past the head —
+ *  at 100 kills (t≈0.3) ~415 HP vs the old ~250, mid-chain ~744,
+ *  three-quarter ~1302, tail 17x base (~2023 in ch1 vs old 690).
+ *  Playtest: any class pinned the dragon at the spawn point by 100
+ *  kills because talent/orb DPS growth dwarfed the old ramp and kill
+ *  rate far exceeded the dragon's feed-in rate. Simulated all three
+ *  classes (movement/retreat replica, priority talent builds): head
+ *  at 100 kills now sits mid-path (~650–1870 of 2131, typical
+ *  ~900–1300), max head ~1300–1940, clear ~5.2–5.8 min in ch1. */
 export function segmentHp(chapter: number, index: number, total: number): number {
   const info = chapterInfo(chapter);
   const t = total <= 1 ? 0 : index / (total - 1);
-  return Math.round(info.baseHp * (1 + 4.8 * t));
+  return Math.round(info.baseHp * (1 + 5 * t + 11 * t * t));
 }
 
 // ---------------------------------------------------------- battle talents
@@ -289,10 +305,10 @@ export function availableTalents(build: BattleBuild, cls: ClassInfo): TalentCard
       "swordup",
       lv >= 2 ? "飛劍強化・進化大劍氣" : `飛劍強化・劍氣 Lv.${lv + 1}`,
       lv === 0
-        ? "飛劍變成寬幅劍氣：每發橫掃 3 段（主目標全傷、另外兩段 35% 傷害）；多重一樣分裂成多道劍氣"
+        ? "飛劍變成寬幅劍氣：每發橫掃 3 段（主目標全傷、另外兩段 20% 傷害）；多重一樣分裂成多道劍氣"
         : lv === 1
-          ? "劍氣橫幅更寬：每發橫掃 3 段（主目標全傷、另外兩段 50% 傷害）"
-          : "進化大劍氣：橫幅最寬，每發橫掃 3 段（主目標全傷、另外兩段 60% 傷害；多重分裂／彈跳／加傷害保留）",
+          ? "劍氣橫幅更寬：每發橫掃 3 段（主目標全傷、另外兩段 30% 傷害）"
+          : "進化大劍氣：橫幅最寬，每發橫掃 3 段（主目標全傷、另外兩段 40% 傷害；多重分裂／彈跳／加傷害保留）",
       "基礎進化",
       true,
     );
