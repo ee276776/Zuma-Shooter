@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   BASE_ATTACK_MAX,
+  BOUNCE_DECAY,
+  BOUNCE_MAX,
   CLASSES,
+  EXTRA_HIT_CAP,
   applyTalent,
   baseAttackCost,
   baseAttackMultiplier,
@@ -122,6 +125,56 @@ const skillRainImg = new Image();
 loadAsset(import("./assets/skill-rain"), (url) => {
   skillRainImg.src = url;
 });
+// Archer 暴風箭 / swordsman 天劍 ultimates cut frame-by-frame from the
+// user's 8-frame sheet (Frame 01 charge -> Frame 08 dissipate), text,
+// dotted borders and white background removed. Atlas 1584x264: row 0 =
+// archer, row 1 = swordsman, eight 198x132 cells in sheet order. Played
+// in order while travelling vertically upward from the hero; damage
+// lands when the pierce frame (Frame 06) appears, not at cast time.
+const ultFramesImg = new Image();
+loadAsset(import("./assets/ult-frames"), (url) => {
+  ultFramesImg.src = url;
+});
+const ULT_CELL_W = 198;
+const ULT_CELL_H = 132;
+const ULT_FRAME_T = 0.09; // seconds per frame, 8 frames = 0.72s
+const ULT_PIERCE_FRAME = 5; // Frame 06 貫穿天際 / 劍光貫穿: damage lands
+// Gunner skill sheets cut frame-by-frame from the user's art, white
+// background keyed to alpha (border flood-fill, so white-hot cores stay
+// opaque), each frame component-isolated so neighbours never bleed in:
+// - grenade-frames.png: 13 frames 156x172, hand pulls pin -> throw ->
+//   arc (4) -> landed -> flash -> explosion -> mushroom -> smoke -> wisp.
+//   Blast damage lands on the flash frame, not at cast/landing.
+// - sniper-frames.png: the user's de-backgrounded sheet, 12 frames
+//   196x340 (top row L->R, then bottom row): idle -> muzzle flash peak
+//   (Frame 04) -> smoke/shell -> settle. Column damage lands on the
+//   peak-flash frame.
+// - robot-frames.png: 12 frames 148x118, idle -> charge -> machine-gun
+//   fire (Frames 03-07, looped in sync with the shots) -> cooldown
+//   smoke -> idle.
+const grenadeFramesImg = new Image();
+const sniperFramesImg = new Image();
+const robotFramesImg = new Image();
+loadAsset(import("./assets/grenade-frames"), (url) => {
+  grenadeFramesImg.src = url;
+});
+loadAsset(import("./assets/sniper-frames"), (url) => {
+  sniperFramesImg.src = url;
+});
+loadAsset(import("./assets/robot-frames"), (url) => {
+  robotFramesImg.src = url;
+});
+const GRENADE_CELL_W = 156;
+const GRENADE_CELL_H = 172;
+const GRENADE_HAND_T = 0.26; // pull pin + throw before it leaves the hand
+const GRENADE_HIT_T = 0.82; // flash frame: blast damage lands here
+const GRENADE_END_T = 1.5;
+const SNIPER_CELL_W = 196;
+const SNIPER_CELL_H = 340;
+const SNIPER_FRAME_T = 0.075; // 12 frames = 0.9s
+const SNIPER_HIT_FRAME = 3; // Frame 04 peak muzzle flash: damage lands
+const ROBOT_CELL_W = 148;
+const ROBOT_CELL_H = 118;
 
 // Dragon atlas cut from the user's gridded five-colour dragon sheet
 // (jade / ice / flame / thunder / gold), one 176px cell per sprite,
@@ -213,7 +266,7 @@ function pathPos(s: number): { x: number; y: number; angle: number } {
 }
 
 // ----------------------------------------------------------------- engine
-type SegKind = "normal" | "steel" | "demon";
+type SegKind = "normal" | "steel" | "demon" | "swift" | "chest" | "splitter" | "priest";
 interface Segment {
   id: number;
   index: number;
@@ -230,13 +283,27 @@ interface Segment {
   slowUntil: number;
   flash: number;
   demonTimer: number;
+  /** Priest-granted shield absorbing damage before HP. */
+  shield: number;
+  markedUntil: number;
+  stunUntil: number;
+  /** Chest segment must be burst before this time or it turns normal. */
+  chestUntil: number;
 }
 interface Projectile {
   x: number; y: number; vx: number; vy: number;
   pierce: number; bounce: number; hit: Set<number>; dead: boolean;
   dmgMul: number;
+  /** Bounces already taken; the next hit decays by BOUNCE_DECAY. */
+  bounced: number;
+  /** Shared bounce+pierce extra-hit budget (EXTRA_HIT_CAP): multi,
+   *  bounce and pierce together can never multiply without limit. */
+  extraLeft: number;
 }
-interface Grenade { x: number; y: number; tx: number; ty: number; t: number; radius: number }
+interface Grenade {
+  x: number; y: number; tx: number; ty: number; radius: number;
+  start: number; hitDone: boolean;
+}
 interface Floater { x: number; y: number; text: string; color: string; until: number; big: boolean }
 interface Particle { x: number; y: number; vx: number; vy: number; until: number; color: string; r: number }
 /** One falling arrow/sword inside a 箭雨 / 萬劍訣 zone. */
@@ -246,16 +313,26 @@ interface RainDrop {
 }
 interface Zone {
   kind: ClassId; x: number; y: number; radius: number;
+  slow?: boolean;
   start: number; until: number; tickAt: number;
   drops: RainDrop[]; dropAt: number;
 }
-interface Fireball { x: number; y: number; state: "warn" | "fall"; at: number }
+interface Fireball { x: number; y: number; state: "warn" | "fall"; at: number; counted?: boolean }
 /** A detached +- orb dropping from its destroyed carrier segment:
  *  catch green for +attack, dodge red to avoid -attack. Shooting the
  *  carrier only makes the orb fall — nothing is gained or lost until
  *  the hero actually touches it (or it hits the ground and is gone). */
 interface FallingOrb { x: number; y: number; vy: number; value: number }
-interface Beam { x: number; width: number; until: number; color: string }
+/** Gunner sniper in flight: 12-frame rifle animation beside the hero;
+ *  the thin column damage lands on the peak muzzle-flash frame. */
+interface SniperAnim { x: number; y: number; start: number; hitDone: boolean }
+/** Archer/swordsman ultimate in flight: 8-frame sheet animation rising
+ *  vertically from the cast position; column damage is applied once,
+ *  when the pierce frame (Frame 06) shows. */
+interface UltAnim {
+  cls: "archer" | "swordsman"; x: number; width: number; dmg: number;
+  start: number; hitDone: boolean;
+}
 
 interface Engine {
   cls: ClassId;
@@ -269,7 +346,7 @@ interface Engine {
   zones: Zone[];
   fireballs: Fireball[];
   fallingOrbs: FallingOrb[];
-  beam: Beam | null;
+  ultAnim: UltAnim | null;
   heroX: number;
   heroTargetX: number;
   time: number;
@@ -286,23 +363,50 @@ interface Engine {
   skill2ReadyAt: number;
   ultReadyAt: number;
   sniperReadyAt: number;
-  sniperBeam: Beam | null;
+  sniperAnim: SniperAnim | null;
   grenades: Grenade[];
   robotsUntil: number;
+  robotsStart: number;
   robotFireAt: number;
   speedMul: number;
+  demonStage: boolean;
+  phaseIdx: number;
+  phaseName: string;
+  phaseDesc: string;
+  phaseKillsStart: number;
+  banner: string;
+  bannerUntil: number;
+  combo: number;
+  comboUntil: number;
+  bestCombo: number;
+  shieldCharges: number;
+  rageUntil: number;
+  catchBuffUntil: number;
+  bonusStars: number;
+  skill3ReadyAt: number;
+  nextId: number;
+  burstUntil: number;
+  refundUsed: number;
+  refundResetAt: number;
   over: "win" | "lose" | null;
   shake: number;
   lastShotSound: number;
 }
 
+/** Growth-feel numbers: 950 -> "950", 5700 -> "5.7K", 1.2e6 -> "1.2M". */
+function fmtNum(n: number): string {
+  const v = Math.round(n);
+  if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(1)}M`;
+  if (v >= 1000) return `${(v / 1000).toFixed(1)}K`;
+  return String(v);
+}
 const SEG_SPACING = 33;
 const SEG_R = 16;
 /** Extra path distance between one dragon's tail and the next dragon's
  *  head, so separate dragons never touch or merge. */
 const DRAGON_GAP = 68;
 
-function createEngine(cls: ClassId, chapter: number, baseAttackLv: number): Engine {
+function createEngine(cls: ClassId, chapter: number, baseAttackLv: number, demonStage = false): Engine {
   const info = chapterInfo(chapter);
   const total = info.segments;
   // Per-segment HP fluctuates around the rising base curve: a mix of
@@ -320,6 +424,8 @@ function createEngine(cls: ClassId, chapter: number, baseAttackLv: number): Engi
     let kind: SegKind = "normal";
     if (t > 0.62 && i % 37 === 20) kind = "demon";
     else if (t > 0.32 && i % 19 === 9) kind = "steel";
+    // Rare demon stage: every non-steel segment is a demon.
+    if (demonStage && kind !== "steel") kind = "demon";
     kinds.push(kind);
     let hp = segmentHp(chapter, i, total);
     if (kind === "steel") hp = Math.round(hp * 0.55);
@@ -390,24 +496,57 @@ function createEngine(cls: ClassId, chapter: number, baseAttackLv: number): Engi
       id: i, index: i, dragon: dragonOf[i] ?? 0, color: colorOf[i] ?? 0,
       s: sCursor, hp, maxHp: hp, kind, bonus,
       alive: true, slowUntil: 0, flash: 0, demonTimer: 3 + (i % 5),
+      shield: 0, markedUntil: 0, stunUntil: 0, chestUntil: 0,
     });
   }
   return {
-    cls, chapter, baseAttackLv, build: freshBuild(), segments,
+    cls, chapter, baseAttackLv,
+    build: { ...freshBuild(), critChance: baseAttackLv >= 5 ? 0.05 : 0, magnet: baseAttackLv >= 20 },
+    segments,
     projectiles: [], floaters: [], particles: [], zones: [], fireballs: [], fallingOrbs: [],
-    beam: null, heroX: W / 2, heroTargetX: W / 2, time: 0, fireTimer: 0.4,
+    ultAnim: null, heroX: W / 2, heroTargetX: W / 2, time: 0, fireTimer: 0.4,
     fireAnim: 0, kills: 0, total, battleLv: 1, killsIntoLv: 0, pendingLevels: 0,
     runBonus: 0, demonPenalty: 0, stunUntil: 0, skill2ReadyAt: 0, ultReadyAt: 0,
-    sniperReadyAt: 0, sniperBeam: null, grenades: [], robotsUntil: 0, robotFireAt: 0,
-    speedMul: 1, over: null, shake: 0, lastShotSound: 0,
+    sniperReadyAt: 0, sniperAnim: null, grenades: [], robotsUntil: 0, robotsStart: 0, robotFireAt: 0,
+    speedMul: 1, demonStage, phaseIdx: -1, phaseName: "", phaseDesc: "",
+    phaseKillsStart: 0, banner: "", bannerUntil: 0, combo: 0, comboUntil: 0,
+    bestCombo: 0, shieldCharges: baseAttackLv >= 10 ? 1 : 0, rageUntil: 0,
+    catchBuffUntil: 0, bonusStars: 0, skill3ReadyAt: 0, nextId: total,
+    burstUntil: 0, refundUsed: 0, refundResetAt: 0,
+    over: null, shake: 0, lastShotSound: 0,
   };
 }
 
 function currentAttack(e: Engine): number {
   const cls = CLASSES[e.cls];
   const raw = cls.attack * baseAttackMultiplier(e.baseAttackLv) + e.runBonus * 1.75; // +- orb bonus scaled with HP
-  return Math.max(3, raw) * e.build.attackMul;
+  return Math.max(3, raw) * e.build.attackMul * (e.time < e.rageUntil ? 1.2 : 1);
 }
+/** Total stacked skill levels: acquiring + every enhancement layer.
+ *  Late-game HP is thick enough that basic attack only sets up;
+ *  stacked skills and the set thresholds carry the clear. */
+function skillLevels(e: Engine): number {
+  const b = e.build;
+  return (b.hasSkill2 ? 1 : 0) + b.skill2DmgLv + b.skill2AreaLv + b.skill2CdLv
+    + (b.hasUlt ? 1 : 0) + b.ultDmgLv + b.ultWidthLv + b.ultCdLv
+    + (b.hasSkill3 ? 1 : 0) + b.skill3Lv
+    + (b.hasSniper ? 1 : 0) + b.sniperDmgLv + b.sniperCdLv;
+}
+function skillSetMul(e: Engine): number {
+  const lv = skillLevels(e);
+  let mul = 1 + lv * 0.1;
+  if (lv >= 3) mul += 0.25; // 集結3: skill damage up
+  if (e.time < e.burstUntil) mul *= 1.6; // 集結12 burst window
+  return mul;
+}
+function maybeBurstWindow(e: Engine) {
+  if (skillLevels(e) >= 12 && e.time >= e.burstUntil) {
+    e.burstUntil = e.time + 5;
+    addFloater(e, W / 2, 170, "集結爆發！技能傷害 +60%（5 秒）", "#fde047", true);
+    if (!mutedGlobal) beep(660, 0.3, "sawtooth", 0.08, 1320);
+  }
+}
+
 /** Swordsman basic projectile: the first 飛劍強化 already turns the
  *  flying sword into a wide horizontal sword-qi crescent; each further
  *  enhancement widens the crescent and raises the side damage, and the
@@ -416,7 +555,7 @@ function currentAttack(e: Engine): number {
 // DPS ran 1.25–2x the other classes and pinned the dragon at spawn even
 // on the thickened HP curve. Rules unchanged (wide crescent, always 3
 // segments, multi splits); only the numbers came down.
-const SWORD_DMG = [1, 1.15, 1.35, 1.7];
+const SWORD_DMG = [1, 1.05, 1.2, 1.45]; // swordsman tuned down to archer/gunner level
 const SWORD_RADIUS = [8, 26, 34, 42];
 /** Crescent half-width in px by enhancement level (drawn width = 2x):
  *  Lv1 ~88px, Lv2 ~112px, Lv3 ~140px across — always spanning at
@@ -428,7 +567,7 @@ const SWORD_QI_HALF_WIDTH = [0, 44, 56, 70];
  *  across a break in the chain. Multi-shot splits into that many
  *  separate crescents, each sweeping its own three segments. */
 const SWORD_QI_SPLASH_TARGETS = 2;
-const SWORD_QI_SPLASH_MUL = [0, 0.2, 0.3, 0.4];
+const SWORD_QI_SPLASH_MUL = [0, 0.15, 0.22, 0.3];
 const SWORD_QI_SPLASH_MAX_DIST = 170;
 function basicRadius(e: Engine): number {
   if (e.cls === "swordsman") return SWORD_RADIUS[e.build.swordLv] ?? 8;
@@ -503,38 +642,210 @@ function burst(e: Engine, x: number, y: number, color: string, n: number) {
   }
 }
 
-function damageSegment(e: Engine, seg: Segment, rawDmg: number, opts: { skill?: boolean } = {}) {
+
+// ------------------------------------------------------------ phase events
+// A run is cut into ~50s phases; each phase changes what the dragon
+// does to you, so you must change target / position / skill timing
+// instead of holding one spot for five minutes.
+const PHASES = [
+  { id: "swift", name: "疾風龍群", desc: "龍速大幅提升、疾風段血量較低：站位要跟上，別被推到防線" },
+  { id: "steel", name: "鋼鐵護衛", desc: "鋼鐵段擋普通攻擊：留技能打它，或換打旁邊的段" },
+  { id: "demon", name: "惡魔炮擊", desc: "惡魔段頻繁射火球：看紅線閃躲，被打中攻擊遞減" },
+  { id: "chest", name: "寶箱龍", desc: "限時打爆金色寶箱段：獎勵三選一＋星星，逾時逃走" },
+  { id: "splitter", name: "分裂龍", desc: "紫色分裂段打爆變兩小段加速：留範圍技能清小段" },
+  { id: "priest", name: "護盾祭司", desc: "祭司段給鄰段護盾：先集火祭司，否則鄰段打不動" },
+] as const;
+
+let mutedGlobal = false;
+
+function triggerPhase(e: Engine, idx: number) {
+  const phase = PHASES[(idx + e.chapter - 1) % PHASES.length] ?? PHASES[0];
+  // Phase reward: clearing the previous phase with enough kills earns
+  // an extra talent choice.
+  if (e.phaseIdx >= 0 && e.kills - e.phaseKillsStart >= 30 && !e.over) {
+    e.pendingLevels += 1;
+    addFloater(e, W / 2, 150, "階段獎勵：三選一！", "#fde047", true);
+  }
+  e.phaseIdx = idx;
+  if (idx === 3) {
+    // Bounce enters the talent pool from phase 4 (late-game only).
+    addFloater(e, W / 2, 196, "後期天賦「彈跳」解鎖！三選一有機會出現（上限 3 次・傷害衰減）", "#fde047", true);
+  }
+  e.phaseName = phase.name;
+  e.phaseDesc = phase.desc;
+  e.phaseKillsStart = e.kills;
+  e.banner = `階段 ${idx + 1}・${phase.name}`;
+  e.bannerUntil = e.time + 2.6;
+  if (!mutedGlobal) beep(440, 0.2, "triangle", 0.07, 880);
+  // Convert upcoming normal segments (not yet deep into the path).
+  const upcoming = e.segments.filter(
+    (seg) => seg.alive && seg.kind === "normal" && seg.s < 420 && seg.bonus === 0,
+  );
+  const convert = (count: number, spacing: number, kind: SegKind, hpMul: number) => {
+    let done = 0;
+    for (let i = 0; i < upcoming.length && done < count; i += spacing) {
+      const seg = upcoming[i];
+      if (!seg || seg.kind !== "normal") continue;
+      seg.kind = kind;
+      seg.hp = Math.max(1, Math.round(seg.hp * hpMul));
+      seg.maxHp = Math.max(seg.maxHp, seg.hp);
+      if (kind === "demon") seg.demonTimer = 1 + done * 0.7;
+      if (kind === "chest") seg.chestUntil = e.time + 70;
+      done += 1;
+    }
+    return done;
+  };
+  switch (phase.id) {
+    case "swift": convert(12, 2, "swift", 0.65); break;
+    case "steel": convert(6, 4, "steel", 0.55); break;
+    case "demon": convert(4, 6, "demon", 1.6); break;
+    case "chest": convert(1, 1, "chest", 1.3); break;
+    case "splitter": convert(6, 4, "splitter", 0.9); break;
+    case "priest": convert(3, 8, "priest", 1.1); break;
+  }
+}
+
+function damageSegment(
+  e: Engine, seg: Segment, rawDmg: number,
+  opts: { skill?: boolean; noChain?: boolean } = {},
+) {
   if (!seg.alive) return;
   let dmg = rawDmg;
-  // Skill damage scaled with the 1.75x HP raise (basic DPS already rose
-  // via fire rate), keeping skill-vs-basic balance and run length.
-  if (opts.skill) dmg *= 1.75;
+  if (opts.skill) {
+    dmg *= 1.75 * skillSetMul(e);
+    if (skillLevels(e) >= 6) seg.slowUntil = Math.max(seg.slowUntil, e.time + 0.8);
+  }
   if (seg.kind === "steel" && !opts.skill) dmg *= 0.25;
+  if (e.time < seg.markedUntil) dmg *= 1.5; // 獵手標記
   const crit = !opts.skill && Math.random() < e.build.critChance;
   if (crit) dmg *= 2;
+  const pos = pathPos(seg.s);
+  // Priest shield absorbs first: neighbours are hard to kill until the
+  // priest segment itself is burst.
+  if (seg.shield > 0) {
+    const absorbed = Math.min(seg.shield, dmg);
+    seg.shield -= absorbed;
+    dmg -= absorbed;
+    addFloater(e, pos.x, pos.y - 30, `護盾-${fmtNum(absorbed)}`, "#c4b5fd");
+    if (dmg <= 0) {
+      seg.flash = e.time + 0.09;
+      return;
+    }
+  }
   seg.hp -= dmg;
   seg.flash = e.time + 0.09;
-  const pos = pathPos(seg.s);
   addFloater(
     e, pos.x + (Math.random() * 16 - 8), pos.y - 18,
-    crit ? `${Math.round(dmg)}!` : `${Math.round(dmg)}`,
+    crit ? `${fmtNum(dmg)}!` : fmtNum(dmg),
     crit ? "#fde047" : seg.kind === "steel" && !opts.skill ? "#cbd5e1" : "#ffffff",
     crit,
   );
+  // 連攜・技能返還: skill hits refund other cooldowns (capped per window).
+  if (opts.skill && e.build.skillRefund) {
+    if (e.time >= e.refundResetAt) { e.refundUsed = 0; e.refundResetAt = e.time + 2; }
+    if (e.refundUsed < 1.5) {
+      e.refundUsed += 0.12;
+      e.skill2ReadyAt = Math.max(e.time, e.skill2ReadyAt - 0.12);
+      e.ultReadyAt = Math.max(e.time, e.ultReadyAt - 0.12);
+      e.skill3ReadyAt = Math.max(e.time, e.skill3ReadyAt - 0.12);
+    }
+  }
+  // 連攜・暴擊爆炸
+  if (crit && e.build.critBoom && !opts.noChain) {
+    burst(e, pos.x, pos.y, "#fde047", 10);
+    for (const other of e.segments) {
+      if (other === seg || !other.alive) continue;
+      if (Math.abs(other.index - seg.index) === 1 && other.dragon === seg.dragon) {
+        damageSegment(e, other, currentAttack(e) * 0.23, { skill: true, noChain: true });
+      }
+    }
+  }
   if (seg.hp > 0) return;
   seg.alive = false;
+  if (opts.skill && skillLevels(e) >= 9) {
+    e.skill2ReadyAt = Math.max(e.time, e.skill2ReadyAt - 0.5);
+    e.ultReadyAt = Math.max(e.time, e.ultReadyAt - 0.5);
+    e.skill3ReadyAt = Math.max(e.time, e.skill3ReadyAt - 0.5);
+  }
   e.kills += 1;
   e.killsIntoLv += 1;
+  // 連殺
+  e.combo = e.time < e.comboUntil ? e.combo + 1 : 1;
+  e.comboUntil = e.time + 3;
+  e.bestCombo = Math.max(e.bestCombo, e.combo);
+  if (e.combo > 0 && e.combo % 15 === 0) {
+    addFloater(e, W / 2, 120, `${e.combo} 連殺！`, "#fb923c", true);
+    if (!mutedGlobal) beep(990, 0.16, "triangle", 0.07, 1480);
+  }
   while (e.killsIntoLv >= killsForLevel(e.battleLv - 1)) {
     e.killsIntoLv -= killsForLevel(e.battleLv - 1);
     e.battleLv += 1;
     e.pendingLevels += 1;
   }
-  burst(e, pos.x, pos.y, seg.kind === "demon" ? "#ef4444" : seg.kind === "steel" ? "#94a3b8" : (DRAGON_MAIN[dragonColorIdx(seg)] ?? "#4ade80"), seg.kind === "demon" ? 26 : 12);
+  const special = seg.kind !== "normal";
+  burst(
+    e, pos.x, pos.y,
+    seg.kind === "demon" ? "#ef4444" : seg.kind === "steel" ? "#94a3b8"
+      : seg.kind === "chest" ? "#fbbf24" : seg.kind === "splitter" ? "#c084fc"
+      : seg.kind === "priest" ? "#a78bfa" : seg.kind === "swift" ? "#22d3ee"
+      : (DRAGON_MAIN[dragonColorIdx(seg)] ?? "#4ade80"),
+    special ? 30 : 12,
+  );
+  if (special && !mutedGlobal) beep(seg.kind === "chest" ? 1320 : 520, 0.18, "triangle", 0.08, seg.kind === "chest" ? 1980 : 260);
+  if (seg.kind === "chest") {
+    e.bonusStars += 3;
+    e.pendingLevels += 1;
+    addFloater(e, pos.x, pos.y - 44, "寶箱龍！三選一＋★3", "#fbbf24", true);
+    e.shake = Math.max(e.shake, 0.2);
+  }
+  if (seg.kind === "priest") {
+    for (const other of e.segments) {
+      if (other.alive && Math.abs(other.index - seg.index) <= 3 && other.dragon === seg.dragon) {
+        other.shield = 0;
+      }
+    }
+    addFloater(e, pos.x, pos.y - 44, "祭司倒下，護盾解除！", "#c4b5fd", true);
+  }
+  if (seg.kind === "splitter") {
+    // Bursts into two small fast segments right behind where it died.
+    const at = e.segments.indexOf(seg);
+    const hp = Math.max(1, Math.round(seg.maxHp * 0.35));
+    const babies: Segment[] = [0, 1].map((k) => ({
+      id: e.nextId++, index: seg.index + 0.3 + k * 0.3, dragon: seg.dragon,
+      color: seg.color, s: seg.s - 20 - k * SEG_SPACING, hp, maxHp: hp,
+      kind: "swift" as SegKind, bonus: 0, alive: true, slowUntil: 0,
+      flash: e.time + 0.15, demonTimer: 3, shield: 0, markedUntil: 0,
+      stunUntil: 0, chestUntil: 0,
+    }));
+    e.segments.splice(at + 1, 0, ...babies);
+    e.total += 2;
+    addFloater(e, pos.x, pos.y - 44, "分裂成兩小段！", "#c084fc", true);
+  }
+  // 獵手標記: marked death explodes into neighbours.
+  if (e.time < seg.markedUntil && !opts.noChain) {
+    burst(e, pos.x, pos.y, "#34d399", 22);
+    for (const other of [...e.segments]) {
+      if (other === seg || !other.alive || other.dragon !== seg.dragon) continue;
+      if (Math.abs(other.index - seg.index) <= 2) {
+        damageSegment(e, other, currentAttack(e) * 0.45, { skill: true, noChain: true });
+      }
+    }
+  }
+  // 連攜・擊殺閃電
+  if (e.build.chainLightning && !opts.noChain && Math.random() < 0.3) {
+    const targets = e.segments
+      .filter((o) => o.alive && o.s > 0 && o.s < PATH_LEN)
+      .map((o) => ({ o, d: Math.hypot(pathPos(o.s).x - pos.x, pathPos(o.s).y - pos.y) }))
+      .filter((t) => t.d < 210)
+      .sort((a, b) => a.d - b.d)
+      .slice(0, 3);
+    for (const t of targets) {
+      burst(e, pathPos(t.o.s).x, pathPos(t.o.s).y, "#fde047", 6);
+      damageSegment(e, t.o, currentAttack(e) * 0.34, { skill: true, noChain: true });
+    }
+    if (targets.length > 0) addFloater(e, pos.x, pos.y - 40, "連鎖閃電！", "#fde047");
+  }
   if (seg.bonus !== 0) {
-    // The orb loses its ride and drops: green must be caught for the
-    // +attack, red must be dodged or it costs attack. Destroying the
-    // carrier alone changes nothing.
     e.fallingOrbs.push({ x: pos.x, y: pos.y, vy: 30, value: seg.bonus });
   }
   if (e.kills >= e.total) e.over = "win";
@@ -561,16 +872,14 @@ function densestPoint(e: Engine): { x: number; y: number } | null {
 function castSkill2(e: Engine, muted: boolean) {
   const cls = CLASSES[e.cls];
   if (e.cls === "gunner") {
-    // 手榴彈: one grenade thrown at a random spot that has monsters,
+    // 手榴彈: manual cast, one grenade at the densest spot,
     // single high-damage blast (not a sustained zone).
-    const alive = e.segments.filter((seg) => seg.alive && seg.s > 0 && seg.s < PATH_LEN);
-    if (alive.length === 0) return;
-    const target = alive[Math.floor(Math.random() * alive.length)];
-    if (!target) return;
-    const pt = pathPos(target.s);
+    const pt = densestPoint(e);
+    if (!pt) return;
     e.grenades.push({
-      x: e.heroX, y: HERO_Y - 70, tx: pt.x, ty: pt.y, t: 0,
+      x: e.heroX, y: HERO_Y - 70, tx: pt.x, ty: pt.y,
       radius: 80 * Math.pow(1.25, e.build.skill2AreaLv),
+      start: e.time, hitDone: false,
     });
     e.skill2ReadyAt = e.time + cls.skill2.cooldown * Math.pow(0.82, e.build.skill2CdLv);
     addFloater(e, pt.x, pt.y - 52, cls.skill2.name, cls.color, true);
@@ -598,11 +907,15 @@ function castSkill2(e: Engine, muted: boolean) {
 
 function castUlt(e: Engine, muted: boolean): boolean {
   if (!e.build.hasUlt || e.time < e.ultReadyAt || e.over) return false;
+  maybeBurstWindow(e);
   const cls = CLASSES[e.cls];
   if (e.cls === "gunner") {
     // 大招: summon two flying robots that machine-gun for a while.
+    e.robotsStart = e.time;
     e.robotsUntil = e.time + 12 * Math.pow(1.35, e.build.ultWidthLv);
-    e.robotFireAt = e.time;
+    // Idle + charge frames (0.26s) play before the first machine-gun
+    // volley, so bullets only leave once the firing frames show.
+    e.robotFireAt = e.time + 0.26;
     e.ultReadyAt = e.time + cls.ult.cooldown * Math.pow(0.8, e.build.ultCdLv);
     addFloater(e, e.heroX, HERO_Y - 140, cls.ult.name, "#fde047", true);
     if (!muted) beep(520, 0.3, "square", 0.06, 880);
@@ -611,19 +924,68 @@ function castUlt(e: Engine, muted: boolean): boolean {
   const baseWidth = e.cls === "swordsman" ? 110 : 94;
   const width = baseWidth * Math.pow(1.35, e.build.ultWidthLv);
   const baseMul = e.cls === "swordsman" ? 13 : 12;
-  const dmg = currentAttack(e) * baseMul * Math.pow(1.5, e.build.ultDmgLv);
-  e.beam = { x: e.heroX, width, until: e.time + 0.45, color: cls.color };
-  e.shake = Math.max(e.shake, 0.28);
+  const dmg = currentAttack(e) * baseMul * Math.pow(1.7, e.build.ultDmgLv);
+  // Launch the 8-frame sheet animation from the cast position; it
+  // charges at the hero's feet, then travels vertically upward. The
+  // column damage lands in stepEngine when the pierce frame (Frame 06
+  // 貫穿天際 / 劍光貫穿) appears, so what you see is when it hits.
+  e.ultAnim = { cls: e.cls, x: e.heroX, width, dmg, start: e.time, hitDone: false };
   e.ultReadyAt = e.time + cls.ult.cooldown * Math.pow(0.8, e.build.ultCdLv);
   addFloater(e, e.heroX, HERO_Y - 120, cls.ult.name, "#fde047", true);
-  if (!muted) beep(120, 0.4, "sawtooth", 0.1, 40);
-  for (const seg of e.segments) {
-    if (!seg.alive || seg.s <= 0) continue;
-    const pos = pathPos(seg.s);
-    if (Math.abs(pos.x - e.heroX) <= width / 2 + SEG_R && pos.y < HERO_Y) {
-      damageSegment(e, seg, dmg, { skill: true });
-    }
+  if (!muted) beep(e.cls === "swordsman" ? 392 : 330, 0.45, "sawtooth", 0.07, 1046);
+  return true;
+}
+
+
+/** Manual skill buttons: timing is the player's decision now. */
+function tryCastSkill2(e: Engine, muted: boolean): boolean {
+  if (!e.build.hasSkill2 || e.time < e.skill2ReadyAt || e.over) return false;
+  maybeBurstWindow(e);
+  castSkill2(e, muted);
+  return true;
+}
+
+function tryCastSkill3(e: Engine, muted: boolean): boolean {
+  if (!e.build.hasSkill3 || e.time < e.skill3ReadyAt || e.over) return false;
+  maybeBurstWindow(e);
+  const cls = CLASSES[e.cls];
+  const lv = e.build.skill3Lv;
+  const power = Math.pow(1.4, lv);
+  e.skill3ReadyAt = e.time + cls.skill3.cooldown * Math.pow(0.85, lv);
+  addFloater(e, e.heroX, HERO_Y - 130, cls.skill3.name, cls.color, true);
+  if (e.cls === "archer") {
+    // 獵手標記: front five segments take +50% and explode on death.
+    const front = e.segments.filter((seg) => seg.alive && seg.s > 0 && seg.s < PATH_LEN).slice(0, 5);
+    if (front.length === 0) { e.skill3ReadyAt = e.time; return false; }
+    for (const seg of front) seg.markedUntil = e.time + 6 + lv * 1.5;
+    if (!muted) beep(1175, 0.18, "triangle", 0.07, 1568);
+    return true;
   }
+  const pt = densestPoint(e);
+  if (!pt) { e.skill3ReadyAt = e.time; return false; }
+  if (e.cls === "gunner") {
+    // 閃光彈: stuns a whole cluster still — buy time / break the chain.
+    const radius = 95 + lv * 20;
+    burst(e, pt.x, pt.y, "#ffffff", 36);
+    e.shake = Math.max(e.shake, 0.18);
+    if (!muted) beep(1568, 0.25, "sine", 0.09, 2093);
+    for (const seg of [...e.segments]) {
+      if (!seg.alive || seg.s <= 0) continue;
+      const pos = pathPos(seg.s);
+      if (Math.hypot(pos.x - pt.x, pos.y - pt.y) <= radius + SEG_R) {
+        seg.stunUntil = e.time + 2.5 + lv * 0.5;
+        damageSegment(e, seg, currentAttack(e) * 1.2 * power, { skill: true });
+      }
+    }
+    return true;
+  }
+  // 劍陣: sustained damage + 50% slow inside the array.
+  e.zones.push({
+    kind: "swordsman", x: pt.x, y: pt.y, radius: 92 + lv * 14, slow: true,
+    start: e.time, until: e.time + 4 + lv * 0.6, tickAt: e.time,
+    drops: [], dropAt: e.time - 0.3,
+  });
+  if (!muted) beep(880, 0.25, "sawtooth", 0.06, 440);
   return true;
 }
 
@@ -631,6 +993,27 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
   if (e.over) return;
   const dt = Math.max(0, Math.min(0.05, dtRaw)) * e.speedMul;
   e.time += dt;
+  mutedGlobal = muted;
+  // ~50s phases: each one changes the enemy behaviour.
+  const phaseIdx = Math.floor(e.time / 50);
+  if (phaseIdx !== e.phaseIdx) triggerPhase(e, phaseIdx);
+  if (e.time >= e.comboUntil) e.combo = 0;
+  // Priest shields top up over time; chest segments escape if ignored.
+  for (let i = 0; i < e.segments.length; i += 1) {
+    const seg = e.segments[i];
+    if (!seg || !seg.alive) continue;
+    if (seg.kind === "chest" && seg.chestUntil > 0 && e.time > seg.chestUntil && seg.s > 0) {
+      seg.kind = "normal";
+      const pos = pathPos(seg.s);
+      addFloater(e, pos.x, pos.y - 40, "寶箱龍逃走了…", "#fbbf24", true);
+    }
+    if (seg.kind !== "priest" || seg.s <= 0 || seg.s >= PATH_LEN) continue;
+    for (let j = Math.max(0, i - 3); j <= Math.min(e.segments.length - 1, i + 3); j += 1) {
+      const other = e.segments[j];
+      if (!other || other === seg || !other.alive || other.dragon !== seg.dragon) continue;
+      other.shield = Math.min(other.maxHp * 0.3, other.shield + other.maxHp * 0.08 * dt);
+    }
+  }
   const cls = CLASSES[e.cls];
   const info = chapterInfo(e.chapter);
 
@@ -663,16 +1046,18 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
   // plus +1.35 per battle level gained this run, so the feed-in rate
   // keeps pace with talent-driven kill rate instead of the dragon
   // being eaten back and pinned at the spawn point.
-  const dragonSpeed = info.speed + 1.35 * (e.battleLv - 1);
+  const dragonSpeed = (info.speed + 0.9 * (e.battleLv - 1))
+    * (e.phaseName === "疾風龍群" ? 1.28 : 1)
+    * (e.demonStage ? 1.08 : 1);
   for (const seg of alive) {
-    const slowed = e.time < seg.slowUntil ? 0.5 : 1;
+    const slowed = e.time < seg.stunUntil ? 0 : e.time < seg.slowUntil ? 0.5 : 1;
     const retreatIdx = retreatBefore.get(seg.dragon);
     if (
       retreatIdx !== undefined &&
       seg.index <= retreatIdx &&
       (dragonHeadS.get(seg.dragon) ?? 0) > 580
     ) {
-      seg.s -= 62 * dt;
+      if (e.time >= seg.stunUntil) seg.s -= 62 * dt;
     } else {
       seg.s += dragonSpeed * slowed * dt;
     }
@@ -702,7 +1087,7 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
     if (seg.kind !== "demon" || seg.s <= 0 || seg.s >= PATH_LEN) continue;
     seg.demonTimer -= dt;
     if (seg.demonTimer <= 0) {
-      seg.demonTimer = 4.2 + Math.random() * 1.8;
+      seg.demonTimer = (e.phaseName === "惡魔炮擊" ? 2.6 : 4.2) + Math.random() * 1.8;
       const pos = pathPos(seg.s);
       if (pos.y < HERO_Y - 110) {
         e.fireballs.push({ x: pos.x, y: pos.y + 16, state: "warn", at: e.time + 0.75 });
@@ -715,12 +1100,29 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
       fb.y += 270 * dt;
       if (Math.abs(fb.x - e.heroX) < 27 && Math.abs(fb.y - (HERO_Y - 34)) < 34) {
         fb.y = H + 99;
+        fb.counted = true;
+        if (e.shieldCharges > 0) {
+          e.shieldCharges -= 1;
+          addFloater(e, e.heroX, HERO_Y - 96, "護盾擋下火球！", "#7dd3fc", true);
+          burst(e, e.heroX, HERO_Y - 50, "#7dd3fc", 18);
+          continue;
+        }
         e.demonPenalty += 1;
         e.runBonus -= e.demonPenalty;
         e.stunUntil = e.time + 0.8;
         e.shake = Math.max(e.shake, 0.3);
         addFloater(e, e.heroX, HERO_Y - 96, `被火球打中！攻擊 -${e.demonPenalty}`, "#f87171", true);
         if (!muted) beep(140, 0.25, "square", 0.08, 60);
+      }
+    }
+  }
+  for (const fb of e.fireballs) {
+    if (!fb.counted && fb.state === "fall" && fb.y > HERO_Y + 26) {
+      fb.counted = true;
+      if (e.build.dodgeShield) {
+        e.shieldCharges = Math.min(2, e.shieldCharges + 1);
+        e.rageUntil = e.time + 4;
+        addFloater(e, e.heroX, HERO_Y - 96, "閃避成功！護盾＋怒氣", "#7dd3fc", true);
       }
     }
   }
@@ -735,11 +1137,21 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
     orb.y += orb.vy * dt;
     if (orb.value > 0 && orb.y > HERO_Y - 190) {
       const dx = e.heroX - orb.x;
-      if (Math.abs(dx) < 96) orb.x += Math.sign(dx) * Math.min(Math.abs(dx), 170 * dt);
+      const magnetR = e.build.magnet ? 230 : 96;
+      if (Math.abs(dx) < magnetR) {
+        orb.x += Math.sign(dx) * Math.min(Math.abs(dx), (e.build.magnet ? 330 : 170) * dt);
+      }
     }
     const caught = orb.y >= HERO_Y - 64 && Math.abs(orb.x - e.heroX) <= 58;
     if (caught) {
+      if (orb.value < 0 && e.shieldCharges > 0) {
+        e.shieldCharges -= 1;
+        addFloater(e, e.heroX, HERO_Y - 96, "護盾擋下紅球！", "#7dd3fc", true);
+        burst(e, orb.x, orb.y, "#7dd3fc", 18);
+        continue;
+      }
       e.runBonus = Math.min(24, e.runBonus + orb.value);
+      if (orb.value > 0 && e.build.magnet) e.catchBuffUntil = e.time + 4;
       addFloater(
         e, e.heroX, HERO_Y - 96,
         orb.value > 0 ? `攻擊 +${orb.value}` : `攻擊 ${orb.value}`,
@@ -763,6 +1175,11 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
         orb.value > 0 ? `錯過 +${orb.value}` : `躲開 ${orb.value}`,
         orb.value > 0 ? "#ffd23e" : "#b6ff5e",
       );
+      if (orb.value < 0 && e.build.dodgeShield) {
+        e.shieldCharges = Math.min(2, e.shieldCharges + 1);
+        e.rageUntil = e.time + 4;
+        addFloater(e, e.heroX, HERO_Y - 96, "閃避成功！護盾＋怒氣", "#7dd3fc", true);
+      }
       continue;
     }
     keptOrbs.push(orb);
@@ -774,7 +1191,7 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
   if (e.time >= e.stunUntil) {
     e.fireTimer -= dt;
     if (e.fireTimer <= 0) {
-      const rate = cls.fireRate * e.build.fireRateMul;
+      const rate = cls.fireRate * e.build.fireRateMul * (e.time < e.catchBuffUntil ? 1.4 : 1);
       e.fireTimer = 1 / rate;
       e.fireAnim = 1;
       const n = e.build.projectiles;
@@ -788,7 +1205,9 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
           vx: Math.cos(angle) * cls.projectileSpeed,
           vy: Math.sin(angle) * cls.projectileSpeed,
           pierce: e.build.pierce, bounce: e.build.bounce,
-          hit: new Set(), dead: false, dmgMul: 1,
+          hit: new Set(), dead: false, bounced: 0,
+          extraLeft: Math.min(EXTRA_HIT_CAP, e.build.bounce + e.build.pierce),
+          dmgMul: [1, 0.92, 0.85, 0.78][i] ?? 0.78, // multi-shot diminishing
         });
       }
       if (e.time - e.lastShotSound > 0.14) {
@@ -822,7 +1241,11 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
     if (!target) continue;
     p.hit.add(target.id);
     const wasSteel = target.kind === "steel";
-    const hitDmg = basicDamage(e) * p.dmgMul;
+    // Bounce hits decay (70% / 50% / 35%): late-game bounce fills the
+    // screen with numbers and clears small segments, but never melts
+    // a thick segment the way full-damage homing did.
+    const decay = p.bounced === 0 ? 1 : (BOUNCE_DECAY[p.bounced - 1] ?? 0.35);
+    const hitDmg = basicDamage(e) * p.dmgMul * decay;
     damageSegment(e, target, hitDmg);
     if (e.cls === "swordsman" && e.build.swordLv >= 1) {
       // Sword-qi sweep (from the first enhancement): the wide crescent
@@ -851,7 +1274,11 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
       addFloater(e, pos.x, pos.y - 34, "鋼鐵・減傷", "#cbd5e1");
       continue;
     }
-    if (p.bounce > 0) {
+    // Bounce and pierce share one extra-hit budget per projectile
+    // (EXTRA_HIT_CAP), so bounce 3 + pierce 3 still means at most
+    // 4 hits per projectile — multi + bounce + pierce cannot stack
+    // multiplicatively. Steel already stopped the projectile above.
+    if (p.extraLeft > 0 && p.bounce > 0) {
       let next: Segment | null = null;
       let nd = 190;
       for (const seg of e.segments) {
@@ -869,41 +1296,53 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
         p.vx = Math.cos(ang) * cls.projectileSpeed;
         p.vy = Math.sin(ang) * cls.projectileSpeed;
         p.bounce -= 1;
+        p.bounced += 1;
+        p.extraLeft -= 1;
         continue;
       }
     }
-    if (p.pierce > 0) {
+    if (p.extraLeft > 0 && p.pierce > 0) {
       p.pierce -= 1;
+      p.extraLeft -= 1;
       continue;
     }
     p.dead = true;
   }
   e.projectiles = e.projectiles.filter((p) => !p.dead);
 
-  // --- gunner sniper rifle (auto-cast, thin straight line, high damage)
-  if (e.build.hasSniper && e.time >= e.sniperReadyAt) {
+  // --- gunner sniper rifle (auto-cast, thin straight line, high
+  // damage): the 12-frame rifle animation plays beside the hero and
+  // the column damage lands on the peak muzzle-flash frame (Frame 04),
+  // not at trigger time. Target column locks when the shot starts.
+  if (e.build.hasSniper && e.time >= e.sniperReadyAt && !e.sniperAnim) {
     const aliveSegs = e.segments.filter((seg) => seg.alive && seg.s > 0 && seg.s < PATH_LEN);
     const front = aliveSegs[0];
     if (front) {
       const pt = pathPos(front.s);
-      e.sniperBeam = { x: pt.x, width: 16, until: e.time + 0.3, color: "#fbbf24" };
+      e.sniperAnim = { x: pt.x, y: pt.y, start: e.time, hitDone: false };
       e.sniperReadyAt = e.time + 9 * Math.pow(0.8, e.build.sniperCdLv);
-      const dmg = atk * 7 * Math.pow(1.5, e.build.sniperDmgLv);
-      addFloater(e, pt.x, pt.y - 52, "狙擊槍", "#fbbf24", true);
+    }
+  }
+  if (e.sniperAnim) {
+    const anim = e.sniperAnim;
+    if (!anim.hitDone && e.time >= anim.start + SNIPER_HIT_FRAME * SNIPER_FRAME_T) {
+      anim.hitDone = true;
+      const dmg = atk * 7 * Math.pow(1.7, e.build.sniperDmgLv);
+      addFloater(e, anim.x, anim.y - 52, "狙擊槍", "#fbbf24", true);
       if (!muted) beep(180, 0.2, "square", 0.09, 60);
       for (const seg of e.segments) {
         if (!seg.alive || seg.s <= 0) continue;
         const pos = pathPos(seg.s);
-        if (Math.abs(pos.x - pt.x) <= 15 && pos.y < HERO_Y) {
+        if (Math.abs(pos.x - anim.x) <= 15 && pos.y < HERO_Y) {
           damageSegment(e, seg, dmg, { skill: true });
         }
       }
     }
+    if (e.time >= anim.start + 12 * SNIPER_FRAME_T) e.sniperAnim = null;
   }
-  if (e.sniperBeam && e.time >= e.sniperBeam.until) e.sniperBeam = null;
 
   // --- flying robots (gunner ult): two drones machine-gunning
-  if (e.time < e.robotsUntil && e.time >= e.robotFireAt) {
+  if (e.time < e.robotsUntil - 0.52 && e.time >= e.robotFireAt) {
     e.robotFireAt = e.time + 0.16;
     for (const dir of [-1, 1]) {
       const rx = e.heroX + dir * 54;
@@ -920,10 +1359,11 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
         const pos = pathPos(nearest.s);
         const ang = Math.atan2(pos.y - ry, pos.x - rx);
         e.projectiles.push({
-          x: rx, y: ry,
+          // Bullets leave from the muzzle the firing frames show.
+          x: rx + dir * 34, y: ry + 4,
           vx: Math.cos(ang) * 640, vy: Math.sin(ang) * 640,
-          pierce: 0, bounce: 0, hit: new Set(), dead: false,
-          dmgMul: 0.42 * Math.pow(1.5, e.build.ultDmgLv), // robot bullets scaled with HP raise
+          pierce: 0, bounce: 0, hit: new Set(), dead: false, bounced: 0, extraLeft: 0,
+          dmgMul: 0.42 * Math.pow(1.7, e.build.ultDmgLv), // robot bullets scaled with HP raise
         });
       }
     }
@@ -933,14 +1373,17 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
     }
   }
 
-  // --- grenades in flight
+  // --- grenades: hand pulls the pin and throws, the grenade arcs
+  // over, lands, then the flash frame detonates — blast damage lands
+  // exactly when the explosion flash shows, and the mushroom/smoke
+  // frames play out after it.
   for (const g of e.grenades) {
-    g.t += dt / 0.55;
-    if (g.t >= 1) {
+    if (!g.hitDone && e.time >= g.start + GRENADE_HIT_T) {
+      g.hitDone = true;
       burst(e, g.tx, g.ty, "#f59e0b", 30);
       e.shake = Math.max(e.shake, 0.22);
       if (!muted) beep(90, 0.3, "sawtooth", 0.1, 40);
-      const dmg = atk * 4.5 * Math.pow(1.45, e.build.skill2DmgLv);
+      const dmg = atk * 4.5 * Math.pow(1.65, e.build.skill2DmgLv);
       for (const seg of e.segments) {
         if (!seg.alive || seg.s <= 0) continue;
         const pos = pathPos(seg.s);
@@ -950,11 +1393,11 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
       }
     }
   }
-  e.grenades = e.grenades.filter((g) => g.t < 1);
+  e.grenades = e.grenades.filter((g) => e.time < g.start + GRENADE_END_T);
 
-  // --- skill 2 (auto-cast)
-  if (e.build.hasSkill2 && e.time >= e.skill2ReadyAt) castSkill2(e, muted);
-  const skillMul = Math.pow(1.45, e.build.skill2DmgLv);
+  // Skill 2 / skill 3 / ult are manual buttons now (timing matters);
+  // only the gunner sniper stays automatic.
+  const skillMul = Math.pow(1.65, e.build.skill2DmgLv);
   for (const zone of e.zones) {
     if (e.time < zone.until && e.time >= zone.tickAt) {
       zone.tickAt = e.time + 0.25;
@@ -963,12 +1406,13 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
       // 5.4/5.76x per segment eating the full zone (1.2–1.28x grenade),
       // and simulated cast totals ~54–57 mul-sum vs grenade ~34
       // (zone centres on the densest spot, grenade targets at random).
-      const mul = zone.kind === "archer" ? 0.45 : 0.48;
-      for (const seg of e.segments) {
+      const mul = zone.slow ? 0.3 : zone.kind === "archer" ? 0.45 : 0.42;
+      for (const seg of [...e.segments]) {
         if (!seg.alive || seg.s <= 0) continue;
         const pos = pathPos(seg.s);
         if (Math.hypot(pos.x - zone.x, pos.y - zone.y) <= zone.radius + SEG_R) {
-          damageSegment(e, seg, atk * mul * skillMul, { skill: true });
+          if (zone.slow) seg.slowUntil = Math.max(seg.slowUntil, e.time + 0.6);
+          damageSegment(e, seg, atk * mul * skillMul * (zone.slow ? Math.pow(1.4, e.build.skill3Lv) : 1), { skill: true });
         }
       }
     }
@@ -1014,7 +1458,24 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
     p.y += p.vy * dt;
     p.vy += 260 * dt;
   }
-  if (e.beam && e.time >= e.beam.until) e.beam = null;
+  // --- ultimate animation: column damage lands on the pierce frame
+  if (e.ultAnim) {
+    const anim = e.ultAnim;
+    if (!anim.hitDone && e.time >= anim.start + ULT_PIERCE_FRAME * ULT_FRAME_T) {
+      anim.hitDone = true;
+      e.shake = Math.max(e.shake, 0.28);
+      if (!muted) beep(120, 0.4, "sawtooth", 0.1, 40);
+      for (const seg of [...e.segments]) {
+        if (!seg.alive || seg.s <= 0) continue;
+        const pos = pathPos(seg.s);
+        if (Math.abs(pos.x - anim.x) <= anim.width / 2 + SEG_R && pos.y < HERO_Y) {
+          burst(e, pos.x, pos.y, anim.cls === "swordsman" ? "#fde68a" : "#6ee7b7", 6);
+          damageSegment(e, seg, anim.dmg, { skill: true });
+        }
+      }
+    }
+    if (e.time >= anim.start + 8 * ULT_FRAME_T + 0.05) e.ultAnim = null;
+  }
   e.shake = Math.max(0, e.shake - dt);
 }
 
@@ -1100,9 +1561,15 @@ function drawGame(ctx: CanvasRenderingContext2D, e: Engine) {
   }
   // background
   const bg = ctx.createLinearGradient(0, 0, 0, H);
-  bg.addColorStop(0, "#16233d");
-  bg.addColorStop(0.75, "#1d3a2a");
-  bg.addColorStop(1, "#14291d");
+  if (e.demonStage) {
+    bg.addColorStop(0, "#2b0a12");
+    bg.addColorStop(0.75, "#3d1020");
+    bg.addColorStop(1, "#1c0508");
+  } else {
+    bg.addColorStop(0, "#16233d");
+    bg.addColorStop(0.75, "#1d3a2a");
+    bg.addColorStop(1, "#14291d");
+  }
   ctx.fillStyle = bg;
   ctx.fillRect(-20, -20, W + 40, H + 40);
   ctx.fillStyle = "rgba(255,255,255,0.05)";
@@ -1116,12 +1583,12 @@ function drawGame(ctx: CanvasRenderingContext2D, e: Engine) {
   // road
   ctx.lineCap = "round";
   ctx.lineJoin = "round";
-  ctx.strokeStyle = "#3d5a3a";
+  ctx.strokeStyle = e.demonStage ? "#5a2430" : "#3d5a3a";
   ctx.lineWidth = 44;
   ctx.beginPath();
   PATH_DENSE.forEach(([x, y], i) => (i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y)));
   ctx.stroke();
-  ctx.strokeStyle = "#57744c";
+  ctx.strokeStyle = e.demonStage ? "#74303e" : "#57744c";
   ctx.lineWidth = 36;
   ctx.stroke();
   ctx.strokeStyle = "rgba(243,229,195,0.35)";
@@ -1175,52 +1642,102 @@ function drawGame(ctx: CanvasRenderingContext2D, e: Engine) {
     ctx.restore();
   }
 
-  // ult beam
-  if (e.beam) {
-    const grad = ctx.createLinearGradient(e.beam.x - e.beam.width / 2, 0, e.beam.x + e.beam.width / 2, 0);
-    grad.addColorStop(0, "rgba(255,255,255,0)");
-    grad.addColorStop(0.5, e.beam.color);
-    grad.addColorStop(1, "rgba(255,255,255,0)");
-    ctx.save();
-    ctx.globalAlpha = 0.75;
-    ctx.fillStyle = grad;
-    ctx.fillRect(e.beam.x - e.beam.width / 2, 0, e.beam.width, HERO_Y - 40);
-    ctx.globalAlpha = 0.95;
-    ctx.fillStyle = "#ffffff";
-    ctx.fillRect(e.beam.x - 3, 0, 6, HERO_Y - 40);
-    ctx.restore();
+  // sniper shot: thin column beam + tracer from the rifle muzzle,
+  // visible only while the muzzle-flash frames (03-06) are on screen;
+  // the damage itself lands on the peak-flash frame in stepEngine.
+  if (e.sniperAnim) {
+    const anim = e.sniperAnim;
+    const frame = Math.floor((e.time - anim.start) / SNIPER_FRAME_T);
+    if (frame >= 2 && frame <= 5) {
+      const fade = frame === 2 ? 0.55 : frame === 5 ? 0.3 : 1;
+      ctx.save();
+      ctx.globalAlpha = 0.9 * fade;
+      ctx.fillStyle = "#fbbf24";
+      ctx.fillRect(anim.x - 2, 0, 4, HERO_Y - 40);
+      ctx.globalAlpha = 0.35 * fade;
+      ctx.fillRect(anim.x - 8, 0, 16, HERO_Y - 40);
+      // tracer from muzzle (rifle drawn beside the hero below)
+      const mx = Math.min(W - 42, e.heroX + 42);
+      ctx.globalAlpha = 0.75 * fade;
+      ctx.strokeStyle = "#fde68a";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(mx, HERO_Y - 109);
+      ctx.lineTo(anim.x, anim.y);
+      ctx.stroke();
+      ctx.restore();
+    }
   }
 
-  // sniper beam (thin straight line)
-  if (e.sniperBeam) {
-    ctx.save();
-    ctx.globalAlpha = 0.9;
-    ctx.fillStyle = "#fbbf24";
-    ctx.fillRect(e.sniperBeam.x - 2, 0, 4, HERO_Y - 40);
-    ctx.globalAlpha = 0.35;
-    ctx.fillRect(e.sniperBeam.x - e.sniperBeam.width / 2, 0, e.sniperBeam.width, HERO_Y - 40);
-    ctx.restore();
-  }
-
-  // grenades arcing toward their target
+  // Grenades, frame-by-frame from the user's sheet: hand pulls the
+  // pin and throws beside the hero, the grenade arcs over in its
+  // tumbling frames, lands, then flash -> explosion -> mushroom ->
+  // smoke at the target. Hand/flying frames near native size, blast
+  // scaled with the damage radius.
   for (const g of e.grenades) {
-    const t = Math.min(1, g.t);
-    const x = g.x + (g.tx - g.x) * t;
-    const y = g.y + (g.ty - g.y) * t - Math.sin(t * Math.PI) * 90;
+    const age = e.time - g.start;
+    const ready = grenadeFramesImg.complete && grenadeFramesImg.naturalWidth > 0;
     ctx.save();
-    ctx.strokeStyle = "rgba(248,113,113,0.8)";
-    ctx.lineWidth = 2;
-    ctx.setLineDash([5, 6]);
-    ctx.beginPath();
-    ctx.arc(g.tx, g.ty, g.radius, 0, Math.PI * 2);
-    ctx.stroke();
-    ctx.setLineDash([]);
-    ctx.fillStyle = "#365314";
-    ctx.beginPath();
-    ctx.arc(x, y, 8, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = "#a3e635";
-    ctx.fillRect(x - 2, y - 13, 4, 6);
+    if (age < GRENADE_HIT_T) {
+      // target ring while it is still on its way
+      ctx.strokeStyle = "rgba(248,113,113,0.8)";
+      ctx.lineWidth = 2;
+      ctx.setLineDash([5, 6]);
+      ctx.beginPath();
+      ctx.arc(g.tx, g.ty, g.radius, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+    if (!ready) {
+      if (age >= GRENADE_HAND_T && age < GRENADE_HIT_T) {
+        const t = Math.min(1, (age - GRENADE_HAND_T) / 0.48);
+        const x = g.x + (g.tx - g.x) * t;
+        const y = g.y + (g.ty - g.y) * t - Math.sin(t * Math.PI) * 90;
+        ctx.fillStyle = "#365314";
+        ctx.beginPath();
+        ctx.arc(x, y, 8, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+      continue;
+    }
+    if (age < GRENADE_HAND_T) {
+      // pull pin (0) -> pin flies (1) -> throw (2), beside the hero
+      const frame = age < 0.09 ? 0 : age < 0.18 ? 1 : 2;
+      const dw = 92;
+      const dh = (dw * GRENADE_CELL_H) / GRENADE_CELL_W;
+      ctx.drawImage(
+        grenadeFramesImg, frame * GRENADE_CELL_W, 0, GRENADE_CELL_W, GRENADE_CELL_H,
+        g.x + 16 - dw / 2, HERO_Y - 14 - dh, dw, dh,
+      );
+    } else if (age < GRENADE_HIT_T - 0.08) {
+      // tumbling arc frames 3-6 along the parabola
+      const t = Math.min(1, (age - GRENADE_HAND_T) / 0.48);
+      const frame = 3 + Math.min(3, Math.floor(t * 4));
+      const x = g.x + (g.tx - g.x) * t;
+      const y = g.y + (g.ty - g.y) * t - Math.sin(t * Math.PI) * 90;
+      const dw = 86;
+      const dh = (dw * GRENADE_CELL_H) / GRENADE_CELL_W;
+      ctx.drawImage(
+        grenadeFramesImg, frame * GRENADE_CELL_W, 0, GRENADE_CELL_W, GRENADE_CELL_H,
+        x - dw / 2, y - dh / 2, dw, dh,
+      );
+    } else {
+      // landed (7) -> flash (8, damage) -> explosion (9) -> mushroom
+      // (10) -> dark smoke (11) -> wisp (12, fading out)
+      const frame = age < GRENADE_HIT_T ? 7
+        : age < GRENADE_HIT_T + 0.09 ? 8
+        : age < GRENADE_HIT_T + 0.22 ? 9
+        : age < GRENADE_HIT_T + 0.38 ? 10
+        : age < GRENADE_HIT_T + 0.54 ? 11 : 12;
+      const dw = frame === 7 ? 86 : Math.min(212, g.radius * 2.15);
+      const dh = (dw * GRENADE_CELL_H) / GRENADE_CELL_W;
+      if (frame === 12) ctx.globalAlpha = Math.max(0, 1 - (age - GRENADE_HIT_T - 0.54) / 0.14);
+      ctx.drawImage(
+        grenadeFramesImg, frame * GRENADE_CELL_W, 0, GRENADE_CELL_W, GRENADE_CELL_H,
+        g.tx - dw / 2, g.ty + g.radius * 0.55 - dh, dw, dh,
+      );
+    }
     ctx.restore();
   }
 
@@ -1337,6 +1854,10 @@ function drawGame(ctx: CanvasRenderingContext2D, e: Engine) {
         : e.time < seg.slowUntil ? "rgba(165,243,252,0.5)"
         : seg.kind === "steel" ? "rgba(148,163,184,0.30)"
         : seg.kind === "demon" ? "rgba(220,38,38,0.22)"
+        : seg.kind === "swift" ? "rgba(34,211,238,0.30)"
+        : seg.kind === "chest" ? "rgba(251,191,36,0.45)"
+        : seg.kind === "splitter" ? "rgba(192,132,252,0.40)"
+        : seg.kind === "priest" ? "rgba(167,139,250,0.40)"
         : null;
       if (overlay) {
         const pos = pathPos(seg.s);
@@ -1417,21 +1938,50 @@ function drawGame(ctx: CanvasRenderingContext2D, e: Engine) {
   for (const seg of alive) {
     if (seg.s < 0 || seg.s > PATH_LEN || seg.bonus !== 0) continue;
     const pos = pathPos(seg.s);
-    const label = String(Math.max(0, Math.ceil(seg.hp)));
+    const label = fmtNum(Math.max(0, Math.ceil(seg.hp)));
     const fontSize = label.length <= 2 ? 16 : label.length === 3 ? 14 : label.length === 4 ? 12 : 10;
     ctx.font = `900 ${fontSize}px sans-serif`;
     ctx.lineWidth = 4;
     ctx.strokeStyle = "rgba(0,0,0,0.72)";
     ctx.strokeText(label, pos.x, pos.y + 1);
     ctx.fillStyle =
-      e.time < seg.slowUntil ? "#a5f3fc" : seg.kind === "steel" ? "#fde68a" : seg.kind === "demon" ? "#ffb37a" : "#ffffff";
+      e.time < seg.slowUntil ? "#a5f3fc" : seg.kind === "steel" ? "#fde68a" : seg.kind === "demon" ? "#ffb37a"
+      : seg.kind === "chest" ? "#fde047" : seg.kind === "splitter" ? "#e9d5ff"
+      : seg.kind === "priest" ? "#ddd6fe" : seg.kind === "swift" ? "#a5f3fc" : "#ffffff";
     ctx.fillText(label, pos.x, pos.y + 1);
-    if (seg.kind === "demon" || seg.kind === "steel") {
+    const icons: Partial<Record<SegKind, string>> = {
+      demon: "😈", steel: "🛡", swift: "⚡", chest: "🎁", splitter: "✂", priest: "✨",
+    };
+    const icon = icons[seg.kind];
+    if (icon) {
       ctx.font = "900 13px sans-serif";
       ctx.lineWidth = 3.5;
-      const icon = seg.kind === "demon" ? "😈" : "🛡";
       ctx.strokeText(icon, pos.x, pos.y - 27);
       ctx.fillText(icon, pos.x, pos.y - 27);
+    }
+    if (seg.shield > 0) {
+      ctx.save();
+      ctx.strokeStyle = "rgba(196,181,253,0.9)";
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.arc(pos.x, pos.y, 20, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+    if (e.time < seg.markedUntil) {
+      ctx.save();
+      ctx.strokeStyle = "#34d399";
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.arc(pos.x, pos.y, 23, 0, Math.PI * 2);
+      ctx.moveTo(pos.x - 28, pos.y); ctx.lineTo(pos.x - 18, pos.y);
+      ctx.moveTo(pos.x + 18, pos.y); ctx.lineTo(pos.x + 28, pos.y);
+      ctx.stroke();
+      ctx.restore();
+    }
+    if (e.time < seg.stunUntil) {
+      ctx.font = "900 14px sans-serif";
+      ctx.fillText("💫", pos.x, pos.y - 27);
     }
   }
   // +- orbs mounted on their carrier segment's body
@@ -1581,6 +2131,42 @@ function drawGame(ctx: CanvasRenderingContext2D, e: Engine) {
     ctx.restore();
   }
 
+  // Ultimate animation （暴風箭 / 天劍）: the user's 8 frames in sheet
+  // order, charging at the hero's feet then travelling vertically
+  // upward through the column. Drawn near the sheet's native cell size
+  // (198px wide) at base width so it stays crisp; width upgrades widen
+  // it along with the damage column. From the pierce frame on, a faint
+  // column trail under the sprite shows the damage lane it just tore.
+  if (e.ultAnim && ultFramesImg.complete && ultFramesImg.naturalWidth > 0) {
+    const anim = e.ultAnim;
+    const age = e.time - anim.start;
+    const frame = Math.min(7, Math.max(0, Math.floor(age / ULT_FRAME_T)));
+    const p = Math.min(1, age / (8 * ULT_FRAME_T));
+    // Charge in place for the first quarter, then accelerate upward.
+    const rise = p < 0.25 ? p * 0.06 : 0.015 + Math.pow((p - 0.25) / 0.75, 1.55) * 0.985;
+    const cy = HERO_Y - 62 - rise * (HERO_Y - 175);
+    const dispW = Math.min(340, Math.max(150, anim.width * (anim.cls === "swordsman" ? 1.7 : 1.9)));
+    const dispH = (dispW * ULT_CELL_H) / ULT_CELL_W;
+    ctx.save();
+    if (frame >= ULT_PIERCE_FRAME) {
+      const trail = ctx.createLinearGradient(anim.x - anim.width / 2, 0, anim.x + anim.width / 2, 0);
+      const lane = anim.cls === "swordsman" ? "253,224,71" : "52,211,153";
+      trail.addColorStop(0, `rgba(${lane},0)`);
+      trail.addColorStop(0.5, `rgba(${lane},0.4)`);
+      trail.addColorStop(1, `rgba(${lane},0)`);
+      ctx.globalAlpha = frame === 7 ? 0.45 : 1;
+      ctx.fillStyle = trail;
+      ctx.fillRect(anim.x - anim.width / 2, cy, anim.width, HERO_Y - 40 - cy);
+    }
+    ctx.globalAlpha = frame === 7 ? Math.max(0, 1 - (age - 7 * ULT_FRAME_T) / (ULT_FRAME_T + 0.05)) : 1;
+    ctx.drawImage(
+      ultFramesImg,
+      frame * ULT_CELL_W, (anim.cls === "swordsman" ? 1 : 0) * ULT_CELL_H, ULT_CELL_W, ULT_CELL_H,
+      anim.x - dispW / 2, cy - dispH / 2, dispW, dispH,
+    );
+    ctx.restore();
+  }
+
   // hero sprite (whole-figure frame animation from the user's sheet)
   const sheet = SHEETS[e.cls];
   const img = sheetImgs[e.cls];
@@ -1610,8 +2196,39 @@ function drawGame(ctx: CanvasRenderingContext2D, e: Engine) {
     ctx.fill();
   }
 
-  // flying robots (gunner ult)
+  // Sniper rifle (gunner extra skill): the user's 12 frames in order
+  // beside the hero — idle, muzzle flash peak (damage lands), smoke
+  // and shell, settle. Drawn downscaled from the 196x340 cell so it
+  // stays crisp.
+  if (e.sniperAnim && sniperFramesImg.complete && sniperFramesImg.naturalWidth > 0) {
+    const age = e.time - e.sniperAnim.start;
+    const frame = Math.min(11, Math.max(0, Math.floor(age / SNIPER_FRAME_T)));
+    const dh = 150;
+    const dw = (dh * SNIPER_CELL_W) / SNIPER_CELL_H;
+    const rx = Math.min(W - 42, e.heroX + 42);
+    ctx.save();
+    ctx.beginPath();
+    ctx.ellipse(rx, HERO_Y + 4, 18, 6, 0, 0, Math.PI * 2);
+    ctx.fillStyle = "rgba(0,0,0,0.4)";
+    ctx.fill();
+    ctx.drawImage(
+      sniperFramesImg, frame * SNIPER_CELL_W, 0, SNIPER_CELL_W, SNIPER_CELL_H,
+      rx - dw / 2, HERO_Y + 4 - dh, dw, dh,
+    );
+    ctx.restore();
+  }
+
+  // Flying robots (gunner ult): the user's 12 frames — idle, charge,
+  // machine-gun fire looped in sync with the 0.16s volleys (bullets
+  // leave from the muzzle the firing frames show), then cooldown
+  // smoke at the end. Left robot mirrored so both guns point outward.
   if (e.time < e.robotsUntil) {
+    const elapsed = e.time - e.robotsStart;
+    const remain = e.robotsUntil - e.time;
+    const frame = elapsed < 0.13 ? 0
+      : elapsed < 0.26 ? 1
+      : remain < 0.52 ? 7 + Math.min(4, Math.floor((0.52 - remain) / 0.104))
+      : 2 + (Math.floor((elapsed - 0.26) / 0.16) % 5);
     for (const dir of [-1, 1]) {
       const rx = e.heroX + dir * 54;
       const ry = HERO_Y - 96 + Math.sin(e.time * 6 + dir) * 5;
@@ -1621,35 +2238,24 @@ function drawGame(ctx: CanvasRenderingContext2D, e: Engine) {
       ctx.beginPath();
       ctx.ellipse(0, 34, 16, 5, 0, 0, Math.PI * 2);
       ctx.fill();
-      // rotor
-      ctx.strokeStyle = "rgba(226,232,240,0.85)";
-      ctx.lineWidth = 3;
-      const rotor = Math.sin(e.time * 40 + dir) * 20;
-      ctx.beginPath();
-      ctx.moveTo(-22, -16);
-      ctx.lineTo(22, -16);
-      ctx.stroke();
-      ctx.beginPath();
-      ctx.moveTo(-rotor, -19);
-      ctx.lineTo(rotor, -19);
-      ctx.stroke();
-      // body
-      ctx.fillStyle = "#475569";
-      ctx.beginPath();
-      ctx.roundRect(-15, -13, 30, 22, 7);
-      ctx.fill();
-      ctx.fillStyle = "#f59e0b";
-      ctx.beginPath();
-      ctx.arc(0, -3, 6, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.fillStyle = "#111827";
-      ctx.beginPath();
-      ctx.arc(0, -3, 2.6, 0, Math.PI * 2);
-      ctx.fill();
-      // machine guns
-      ctx.fillStyle = "#1f2937";
-      ctx.fillRect(-13, 7, 5, 15);
-      ctx.fillRect(8, 7, 5, 15);
+      if (robotFramesImg.complete && robotFramesImg.naturalWidth > 0) {
+        const dw = 96;
+        const dh = (dw * ROBOT_CELL_H) / ROBOT_CELL_W;
+        if (dir < 0) ctx.scale(-1, 1);
+        ctx.drawImage(
+          robotFramesImg, frame * ROBOT_CELL_W, 0, ROBOT_CELL_W, ROBOT_CELL_H,
+          -dw / 2, -dh / 2, dw, dh,
+        );
+      } else {
+        ctx.fillStyle = "#475569";
+        ctx.beginPath();
+        ctx.roundRect(-15, -13, 30, 22, 7);
+        ctx.fill();
+        ctx.fillStyle = "#f59e0b";
+        ctx.beginPath();
+        ctx.arc(0, -3, 6, 0, Math.PI * 2);
+        ctx.fill();
+      }
       ctx.restore();
     }
   }
@@ -1676,6 +2282,34 @@ function drawGame(ctx: CanvasRenderingContext2D, e: Engine) {
     ctx.fillText(f.text, f.x, y);
   }
   ctx.globalAlpha = 1;
+  // Phase banner (small, non-blocking) + combo counter.
+  if (e.time < e.bannerUntil && e.banner) {
+    ctx.save();
+    ctx.globalAlpha = Math.min(1, (e.bannerUntil - e.time) / 0.5);
+    ctx.fillStyle = "rgba(0,0,0,0.55)";
+    ctx.beginPath();
+    ctx.roundRect(W / 2 - 165, 34, 330, 44, 12);
+    ctx.fill();
+    ctx.textAlign = "center";
+    ctx.font = "900 19px sans-serif";
+    ctx.fillStyle = "#fde047";
+    ctx.fillText(e.banner, W / 2, 55);
+    ctx.font = "bold 10px sans-serif";
+    ctx.fillStyle = "#ffffff";
+    ctx.fillText(e.phaseDesc, W / 2, 71, 318);
+    ctx.restore();
+  }
+  if (e.combo >= 5) {
+    ctx.save();
+    ctx.textAlign = "right";
+    ctx.font = "900 18px sans-serif";
+    ctx.lineWidth = 4;
+    ctx.strokeStyle = "rgba(0,0,0,0.65)";
+    ctx.strokeText(`${e.combo} 連殺`, W - 12, 30);
+    ctx.fillStyle = "#fb923c";
+    ctx.fillText(`${e.combo} 連殺`, W - 12, 30);
+    ctx.restore();
+  }
   ctx.restore();
 }
 
@@ -1687,6 +2321,9 @@ interface HudState {
   skill2Cd: number; ultCd: number; hasSkill2: boolean; hasUlt: boolean;
   projectiles: number; bounce: number; pierce: number;
   hasSniper: boolean; sniperCd: number; robotsLeft: number; swordLv: number;
+  phaseName: string; phaseDesc: string; combo: number; shieldCharges: number;
+  hasSkill3: boolean; skill3Cd: number; bonusStars: number; demonStage: boolean;
+  skillLv: number; skillMul: number; burstLeft: number;
 }
 
 export function App() {
@@ -1699,8 +2336,9 @@ export function App() {
   const [cards, setCards] = useState<TalentCard[] | null>(null);
   const [rerolls, setRerolls] = useState(1);
   const [paused, setPaused] = useState(false);
-  const [result, setResult] = useState<{ win: boolean; stars: number; kills: number; time: number; firstClear: boolean } | null>(null);
+  const [result, setResult] = useState<{ win: boolean; stars: number; kills: number; time: number; firstClear: boolean; demonStage: boolean; bestCombo: number } | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
+  const [warning, setWarning] = useState(false);
   const engineRef = useRef<Engine | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const saveRef = useRef(save);
@@ -1726,7 +2364,24 @@ export function App() {
 
   const startBattle = useCallback((ch: number) => {
     const s = saveRef.current;
-    engineRef.current = createEngine(s.selectedClass, ch, s.baseAttackLv);
+    // Rare demon stage: chapter after every 3 chapters (4/7/10…), 50%
+    // roll stored per chapter so failing does not re-roll it.
+    let demonStage = false;
+    if (ch >= 4 && (ch - 1) % 3 === 0) {
+      try {
+        const key = "zu-ma-zhi-ye-ban-demon-rolls-v1";
+        const rolls = JSON.parse(window.localStorage.getItem(key) ?? "{}") as Record<string, boolean>;
+        if (rolls[String(ch)] === undefined) {
+          rolls[String(ch)] = Math.random() < 0.5;
+          window.localStorage.setItem(key, JSON.stringify(rolls));
+        }
+        demonStage = rolls[String(ch)] === true;
+      } catch {
+        demonStage = false;
+      }
+    }
+    engineRef.current = createEngine(s.selectedClass, ch, s.baseAttackLv, demonStage);
+    setWarning(demonStage);
     resultHandledRef.current = false;
     setChapter(ch);
     setCards(null);
@@ -1735,6 +2390,12 @@ export function App() {
     setHud(null);
     setScreen("battle");
   }, []);
+
+  useEffect(() => {
+    if (!warning) return;
+    const t = window.setTimeout(() => setWarning(false), 2600);
+    return () => window.clearTimeout(t);
+  }, [warning]);
 
   // Battle loop.
   useEffect(() => {
@@ -1749,7 +2410,7 @@ export function App() {
       if (!e || !canvas) return;
       const dt = last === 0 ? 0 : (now - last) / 1000;
       last = now;
-      const blocked = cards !== null || paused || result !== null;
+      const blocked = cards !== null || paused || result !== null || warning;
       if (!blocked) stepEngine(e, dt, saveRef.current.muted);
 
       const ctx = canvas.getContext("2d");
@@ -1777,13 +2438,19 @@ export function App() {
           sniperCd: Math.max(0, e.sniperReadyAt - e.time),
           robotsLeft: Math.max(0, e.robotsUntil - e.time),
           swordLv: e.build.swordLv,
+          phaseName: e.phaseName, phaseDesc: e.phaseDesc, combo: e.combo,
+          shieldCharges: e.shieldCharges, hasSkill3: e.build.hasSkill3,
+          skill3Cd: Math.max(0, e.skill3ReadyAt - e.time),
+          bonusStars: e.bonusStars, demonStage: e.demonStage,
+          skillLv: skillLevels(e), skillMul: skillSetMul(e),
+          burstLeft: Math.max(0, e.burstUntil - e.time),
         });
       }
 
       // Level-up: pause and offer 3 talents.
       if (e.pendingLevels > 0 && cards === null && !e.over) {
-        setRerolls(1);
-        setCards(drawTalents(e.build, CLASSES[e.cls]));
+        setRerolls(saveRef.current.baseAttackLv >= 15 ? 2 : 1);
+        setCards(drawTalents(e.build, CLASSES[e.cls], { phase: e.phaseIdx + 1, skillLv: skillLevels(e), kills: e.kills }));
         if (!saveRef.current.muted) beep(784, 0.18, "triangle", 0.07, 1175);
       }
 
@@ -1791,10 +2458,11 @@ export function App() {
         resultHandledRef.current = true;
         const info = chapterInfo(e.chapter);
         const firstClear = e.over === "win" && e.chapter > saveRef.current.clearedChapter;
-        const stars = e.over === "win"
+        const baseStars = (e.over === "win"
           ? firstClear ? info.firstClearStars : info.replayStars
-          : Math.min(6, Math.floor(e.kills / 50));
-        setResult({ win: e.over === "win", stars, kills: e.kills, time: e.time, firstClear });
+          : Math.min(6, Math.floor(e.kills / 50))) + e.bonusStars;
+        const stars = e.demonStage ? Math.round(baseStars * 1.5) : baseStars;
+        setResult({ win: e.over === "win", stars, kills: e.kills, time: e.time, firstClear, demonStage: e.demonStage, bestCombo: e.bestCombo });
         updateSave({
           stars: saveRef.current.stars + stars,
           clearedChapter: e.over === "win"
@@ -1805,7 +2473,7 @@ export function App() {
     };
     raf = requestAnimationFrame(loop);
     return () => cancelAnimationFrame(raf);
-  }, [screen, cards, paused, result, updateSave]);
+  }, [screen, cards, paused, result, warning, updateSave]);
 
   const chooseCard = (card: TalentCard) => {
     const e = engineRef.current;
@@ -1813,10 +2481,12 @@ export function App() {
     const hadSkill2 = e.build.hasSkill2;
     const hadUlt = e.build.hasUlt;
     const hadSniper = e.build.hasSniper;
+    const hadSkill3 = e.build.hasSkill3;
     e.build = applyTalent(e.build, card.id);
     if (!hadSkill2 && e.build.hasSkill2) e.skill2ReadyAt = e.time + 2.5;
     if (!hadUlt && e.build.hasUlt) e.ultReadyAt = e.time + 4;
     if (!hadSniper && e.build.hasSniper) e.sniperReadyAt = e.time + 2;
+    if (!hadSkill3 && e.build.hasSkill3) e.skill3ReadyAt = e.time + 2;
     if (card.id === "swordup") {
       addFloater(
         e, e.heroX, HERO_Y - 130,
@@ -1833,12 +2503,20 @@ export function App() {
     const e = engineRef.current;
     if (!e || rerolls <= 0) return;
     setRerolls(rerolls - 1);
-    setCards(drawTalents(e.build, CLASSES[e.cls]));
+    setCards(drawTalents(e.build, CLASSES[e.cls], { phase: e.phaseIdx + 1, skillLv: skillLevels(e), kills: e.kills }));
   };
 
   const fireUlt = () => {
     const e = engineRef.current;
-    if (e && cards === null && !paused) castUlt(e, saveRef.current.muted);
+    if (e && cards === null && !paused && !warning) castUlt(e, saveRef.current.muted);
+  };
+  const fireSkill2 = () => {
+    const e = engineRef.current;
+    if (e && cards === null && !paused && !warning) tryCastSkill2(e, saveRef.current.muted);
+  };
+  const fireSkill3 = () => {
+    const e = engineRef.current;
+    if (e && cards === null && !paused && !warning) tryCastSkill3(e, saveRef.current.muted);
   };
 
   useEffect(() => {
@@ -1851,6 +2529,8 @@ export function App() {
         ev.preventDefault();
         fireUlt();
       }
+      if (ev.key === "q" || ev.key === "Q") fireSkill2();
+      if (ev.key === "e" || ev.key === "E") fireSkill3();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -1930,7 +2610,7 @@ export function App() {
           <div className="mt-1 flex flex-wrap gap-1.5 text-xs text-[var(--dim)]">
             <span>攻擊 {hud?.attack ?? "…"}</span>
             <span>・{cls.evolves && (hud?.swordLv ?? 0) >= 1 ? "劍氣" : cls.projectile} x{hud?.projectiles ?? 1}</span>
-            {(hud?.bounce ?? 0) > 0 && <span>・彈跳 {hud?.bounce}</span>}
+            {(hud?.bounce ?? 0) > 0 && <span>・彈跳 {hud?.bounce}/{BOUNCE_MAX}</span>}
             {(hud?.pierce ?? 0) > 0 && <span>・貫穿 {hud?.pierce}</span>}
             {hud?.hasSkill2 && (
               <span>・{cls.skill2.name} {hud.skill2Cd > 0 ? `${hud.skill2Cd.toFixed(0)}s` : "就緒"}</span>
@@ -1945,6 +2625,20 @@ export function App() {
           </div>
         </div>
 
+        <div className="px-3 pt-0.5 text-xs">
+          <span className="font-black text-amber-300">
+            {hud?.demonStage ? "😈 惡魔關卡・" : ""}階段・{hud?.phaseName || "準備中"}
+          </span>
+          <span className="text-[var(--dim)]"> {hud?.phaseDesc}</span>
+          {(hud?.combo ?? 0) >= 5 && <span className="font-black text-orange-400"> ・{hud?.combo} 連殺</span>}
+          {(hud?.shieldCharges ?? 0) > 0 && <span className="text-sky-300"> ・護盾 x{hud?.shieldCharges}</span>}
+          {(hud?.bonusStars ?? 0) > 0 && <span className="text-amber-300"> ・寶箱 ★+{hud?.bonusStars}</span>}
+          <span className="font-bold text-violet-300">
+            {" "}・技能戰力 Lv.{hud?.skillLv ?? 0}（集結 x{(hud?.skillMul ?? 1).toFixed(2)}
+            {(hud?.skillLv ?? 0) < 3 ? "，3 層質變" : (hud?.skillLv ?? 0) < 6 ? "，6 層技能減速" : (hud?.skillLv ?? 0) < 9 ? "，9 層擊殺返CD" : (hud?.skillLv ?? 0) < 12 ? "，12 層集結爆發" : "，集結完成"}）
+          </span>
+          {(hud?.burstLeft ?? 0) > 0 && <span className="font-black text-yellow-300"> 集結爆發 {hud?.burstLeft.toFixed(0)}s！</span>}
+        </div>
         <div className="relative min-h-0 flex-1 px-2 pt-1">
           <canvas
             ref={canvasRef}
@@ -1959,6 +2653,38 @@ export function App() {
               if (ev.buttons > 0 || ev.pointerType === "touch") onCanvasPointer(ev);
             }}
           />
+          {hud?.hasSkill2 && (
+            <button
+              type="button"
+              aria-label={`釋放技能 ${cls.skill2.name}`}
+              onClick={fireSkill2}
+              disabled={hud.skill2Cd > 0}
+              className={`absolute bottom-4 left-4 flex h-20 w-20 flex-col items-center justify-center rounded-full border-4 text-sm font-black shadow-lg ${
+                hud.skill2Cd <= 0
+                  ? "animate-pulse border-emerald-300 bg-emerald-600 text-white"
+                  : "border-slate-500 bg-slate-700/85 text-slate-300"
+              }`}
+            >
+              <span>{cls.skill2.name}</span>
+              <span className="text-xs font-bold">{hud.skill2Cd <= 0 ? "點我釋放" : `${Math.ceil(hud.skill2Cd)}s`}</span>
+            </button>
+          )}
+          {hud?.hasSkill3 && (
+            <button
+              type="button"
+              aria-label={`釋放技能 ${cls.skill3.name}`}
+              onClick={fireSkill3}
+              disabled={hud.skill3Cd > 0}
+              className={`absolute bottom-28 left-4 flex h-16 w-16 flex-col items-center justify-center rounded-full border-4 text-xs font-black shadow-lg ${
+                hud.skill3Cd <= 0
+                  ? "animate-pulse border-sky-300 bg-sky-600 text-white"
+                  : "border-slate-500 bg-slate-700/85 text-slate-300"
+              }`}
+            >
+              <span>{cls.skill3.name}</span>
+              <span className="text-[11px] font-bold">{hud.skill3Cd <= 0 ? "點我釋放" : `${Math.ceil(hud.skill3Cd)}s`}</span>
+            </button>
+          )}
           {hud?.hasUlt && (
             <button
               type="button"
@@ -1977,8 +2703,24 @@ export function App() {
           )}
         </div>
         <p className="pb-safe px-3 pb-2 text-center text-xs text-[var(--dim)]">
-          拖動移動{cls.name}・自動射擊・接住掉落的綠球、躲開紅球與惡魔火球紅線
+          拖動移動{cls.name}・自動射擊・技能手動點按鈕釋放（Q/E/空白鍵）・接綠球躲紅球與火球紅線
         </p>
+
+        {warning && (
+          <button
+            type="button"
+            aria-label="惡魔關卡警告，點任意處開始"
+            onClick={() => setWarning(false)}
+            className="fixed inset-0 z-30 flex flex-col items-center justify-center bg-red-950/85 p-6 text-center"
+          >
+            <span className="animate-pulse text-5xl font-black tracking-widest text-red-500">WARNING</span>
+            <span className="mt-3 text-2xl font-black text-red-200">惡魔關卡出現！！</span>
+            <span className="mt-2 text-sm text-red-300">
+              全龍惡魔化（鋼鐵除外）・地獄背景・獎勵 x1.5・失敗不重骰
+            </span>
+            <span className="mt-6 rounded-xl bg-red-600 px-5 py-2.5 font-black text-white">點任意處開打</span>
+          </button>
+        )}
 
         {cards && (
           <div className="fixed inset-0 z-20 flex items-center justify-center bg-black/70 p-4" role="dialog" aria-label="升等三選一天賦">
@@ -2027,7 +2769,7 @@ export function App() {
                 <p className="mt-2 text-sm leading-6 text-[var(--dim)]">
                   {cls.name}・攻擊 {Math.round(currentAttack(e))}・{cls.projectile} x{e.build.projectiles}
                   <br />
-                  彈跳 {e.build.bounce}・貫穿 {e.build.pierce}・暴擊 {Math.round(e.build.critChance * 100)}%
+                  彈跳 {e.build.bounce}/{BOUNCE_MAX}（後期解鎖・衰減 70%／50%／35%）・貫穿 {e.build.pierce}・暴擊 {Math.round(e.build.critChance * 100)}%
                   <br />
                   {e.build.hasSkill2 ? `${cls.skill2.name} 已取得（傷害 Lv.${e.build.skill2DmgLv}）` : `${cls.skill2.name} 未取得`}
                   <br />
@@ -2076,7 +2818,7 @@ export function App() {
               </h2>
               <p className="mt-2 text-sm text-[var(--dim)]">
                 第 {chapter} 章・擊殺 {result.kills}・用時 {Math.floor(result.time / 60)} 分 {Math.floor(result.time % 60)} 秒
-                {result.firstClear ? "・首次通關" : ""}
+                {result.firstClear ? "・首次通關" : ""}{result.demonStage ? "・惡魔關卡獎勵 x1.5" : ""}・最高 {result.bestCombo} 連殺
               </p>
               <p className="mt-3 text-xl font-black text-amber-300">★ +{result.stars}</p>
               <div className="mt-5 grid gap-2">
@@ -2163,7 +2905,7 @@ export function App() {
       <div className="mt-2 rounded-2xl bg-[var(--surface)] p-3 text-sm leading-6">
         <p>{cls.desc}</p>
         <p className="mt-1">
-          <b style={{ color: cls.color }}>第二技能・{cls.skill2.name}</b>：{cls.skill2.desc}（冷卻 {cls.skill2.cooldown} 秒，戰鬥中升等三選一取得，自動施放）
+          <b style={{ color: cls.color }}>第二技能・{cls.skill2.name}</b>：{cls.skill2.desc}（冷卻 {cls.skill2.cooldown} 秒，戰鬥中升等三選一取得，點左下按鈕手動釋放）
         </p>
         {cls.extraSkill && (
           <p>
@@ -2171,15 +2913,18 @@ export function App() {
           </p>
         )}
         <p>
+          <b style={{ color: cls.color }}>新技能・{cls.skill3.name}</b>：{cls.skill3.desc}（冷卻 {cls.skill3.cooldown} 秒，三選一取得，點左側按鈕手動釋放）
+        </p>
+        <p>
           <b className="text-amber-300">大招・{cls.ult.name}</b>：{cls.ult.desc}（冷卻 {cls.ult.cooldown} 秒，同樣三選一取得，點按鈕釋放）
         </p>
         {cls.evolves && (
           <p>
-            <b className="text-red-300">基礎進化</b>：戰鬥中抽到「飛劍強化」一次，飛劍就變寬幅劍氣，每發橫掃 3 段（主目標全傷、另外兩段 20%→30%→40% 傷害），強化越多次橫幅越寬、第三次進化大劍氣；多重一樣分裂成多道劍氣，彈跳／加傷害都保留。唯一有基礎進化的職業。
+            <b className="text-red-300">基礎進化</b>：戰鬥中抽到「飛劍強化」一次，飛劍就變寬幅劍氣，每發橫掃 3 段（主目標全傷、另外兩段 15%→22%→30% 傷害），強化越多次橫幅越寬、第三次進化大劍氣；多重一樣分裂成多道劍氣，後期彈跳（上限 3 次、傷害衰減）／加傷害都保留。唯一有基礎進化的職業。
           </p>
         )}
         <p className="text-[var(--dim)]">
-          除基本攻擊外技能都有冷卻、不能連放；升等可能抽到減少冷卻的天賦。技能加強天賦要先取得該技能，之後才會出現。
+          除基本攻擊外技能都有冷卻、不能連放，全部手動按鈕釋放（狙擊槍自動）；龍血是指數曲線（前期低清得爽、後段跳倍數到數千），普攻後段只剩鋪墊，要靠技能重複疊層（傷害／範圍／冷卻可疊 5 層）與集結質變：集結 3 層技能傷害提升、6 層技能命中減速、9 層技能擊殺返還冷卻、12 層開技能觸發 5 秒集結爆發。留技能等護盾祭司／寶箱龍／惡魔炮擊階段一起開，爆發窗打穿。
         </p>
       </div>
 
@@ -2232,6 +2977,12 @@ export function App() {
             </button>
           )}
         </div>
+        <p className="mt-2 text-xs leading-5 text-[var(--dim)]">
+          質變解鎖：Lv.5 開局暴擊 5%・Lv.10 開局護盾 1 層・Lv.15 三選一重抽 2 次・Lv.20 開局磁吸接球
+          {save.baseAttackLv >= 5 ? "（已解鎖暴擊" : "（未解鎖"}
+          {save.baseAttackLv >= 10 ? "／護盾" : ""}{save.baseAttackLv >= 15 ? "／重抽" : ""}{save.baseAttackLv >= 20 ? "／磁吸" : ""}
+          {save.baseAttackLv >= 5 ? "）" : "）"}
+        </p>
         {baseCost !== null && save.stars < baseCost && (
           <p className="mt-2 text-xs text-[var(--dim)]">星星不足：通關章節可得星星（首次通關最多）。</p>
         )}
@@ -2282,23 +3033,31 @@ export function App() {
             <ul className="list-disc pl-5">
               <li><b>基礎天賦（局外・永久）</b>：用星星升攻擊強化，每級初始攻擊 +14%，沒有減少冷卻。通關得星星，首次通關最多，重打也有少量，失敗依擊殺給少量。</li>
               <li><b>戰鬥天賦（局內・每局重選）</b>：打死一定數量升等（第一次 6 隻，之後越來越多），戰鬥暫停三選一，可重抽一次。一局約升 13 等。</li>
-              <li>通用：多重（2／3／4 發）、彈跳、貫穿、攻擊 +25%、射速 +18%、暴擊 +12%。</li>
+              <li>通用：多重（2／3／4 發，每發傷害遞減 100%／92%／85%／78%）、貫穿、攻擊 +25%、射速 +18%、暴擊 +12%。</li>
+              <li><b>彈跳（後期爽感）</b>：前期天賦池不出現，階段 4 後（或技能集結 6 層／擊殺 150）才稀有進池；上限 3 次，彈跳傷害依序衰減 70%／50%／35%，與貫穿共用每發最多額外命中 3 段，鋼鐵段擋下。後段血厚時負責整頁跳數字清小段，厚血段仍靠技能疊層集結。</li>
+              <li>連攜質變：暴擊爆炸、擊殺連鎖閃電、磁吸接球（接綠球射速 +40%）、閃避護盾（躲紅球／火球得護盾＋怒氣）、技能命中返還冷卻。</li>
+              <li>技能疊層與集結：技能傷害／範圍／冷卻可重複抽疊至 5 層；技能總層數計入集結——3 層技能傷害提升、6 層技能命中減速、9 層技能擊殺返還冷卻、12 層開技能觸發集結爆發（5 秒技能傷害 +60%）。後段血厚到普攻打不動，靠疊層集結逆轉；HUD 顯示技能戰力與集結進度。</li>
               <li>技能加強（傷害／範圍／冷卻）必須先取得該技能，之後升等才會出現。除基本攻擊外技能都有冷卻、不能連放，升等可能抽到減少冷卻。</li>
             </ul>
           </section>
           <section>
             <h3 className="font-black text-[var(--text)]">三職業技能</h3>
             <ul className="list-disc pl-5">
-              <li><b>弓箭手</b>：箭雨（冷卻 12 秒，怪物密集區持續降箭）；大招暴風箭（冷卻 26 秒，正前方一整條大範圍，點按鈕釋放）。</li>
-              <li><b>槍手</b>：基礎單一手槍；手榴彈（冷卻 10 秒，扔向隨機有怪處，單發範圍高傷害）；狙擊槍（冷卻 9 秒，單一直線高傷害但很細）；大招飛行機器人（冷卻 34 秒，召喚兩台持續機槍掃射約 12 秒）。</li>
-              <li><b>修仙劍客</b>：基礎飛劍，抽到「飛劍強化」一次就變寬幅劍氣、每發橫掃 3 段（主目標全傷、另外兩段 20%→30%→40%），強化越多次橫幅越寬、第三次進化大劍氣，多重一樣分裂成多道劍氣（彈跳／加傷害保留，唯一基礎進化）；萬劍訣（冷卻 12 秒，持續降下大量飛劍）；大招天劍（冷卻 26 秒，較粗單一直線高傷害）。</li>
+              <li><b>弓箭手</b>：箭雨（冷卻 12 秒，手動，怪物密集區持續降箭）；獵手標記（冷卻 16 秒，手動，標記前 5 段受傷 +50%、死亡爆炸）；大招暴風箭（冷卻 26 秒，腳下聚風、暴風向上貫穿正前方一整條大範圍，點按鈕釋放）。</li>
+              <li><b>槍手</b>：基礎單一手槍；手榴彈（冷卻 10 秒，手動，扔向怪物最密集處，單發範圍高傷害）；閃光彈（冷卻 18 秒，手動，範圍暈眩停住 2.5 秒）；狙擊槍（冷卻 9 秒，自動，單一直線高傷害但很細）；大招飛行機器人（冷卻 34 秒，召喚兩台持續機槍掃射約 12 秒）。</li>
+              <li><b>修仙劍客</b>：基礎飛劍，抽到「飛劍強化」一次就變寬幅劍氣、每發橫掃 3 段（主目標全傷、另外兩段 15%→22%→30%），強化越多次橫幅越寬、第三次進化大劍氣，多重一樣分裂成多道劍氣（後期彈跳上限 3 次衰減／加傷害保留，唯一基礎進化）；萬劍訣（冷卻 12 秒，手動，持續降下大量飛劍）；劍陣（冷卻 17 秒，手動，持續傷害＋陣內減速 50%）；大招天劍（冷卻 26 秒，腳下起劍陣、天劍向上貫穿整條直線高傷害）。</li>
             </ul>
           </section>
           <section>
+            <h3 className="font-black text-[var(--text)]">階段事件（約每 50 秒換一階段）</h3>
+            <ul className="list-disc pl-5">
+              <li>疾風龍群⚡：龍速大幅提升、疾風段血較低；鋼鐵護衛🛡：鋼鐵段擋普通攻擊，留技能打；惡魔炮擊😈：火球頻繁，看紅線閃；寶箱龍🎁：限時打爆得三選一＋★3；分裂龍✂：打爆變兩小段加速；護盾祭司✨：給鄰段護盾，先集火祭司。階段擊殺達標另有階段獎勵三選一，連殺有計數。</li>
+              <li>稀有惡魔關卡：第 4／7／10…章（每 3 章後下一章）50% 出現，先跳 WARNING、地獄背景、全龍惡魔化（鋼鐵除外）、獎勵 x1.5，失敗重打不重骰。</li>
+            </ul>
             <h3 className="font-black text-[var(--text)]">特殊龍段</h3>
             <ul className="list-disc pl-5">
               <li>鋼鐵龍段（中段後出現，灰色調＋🛡）：普通攻擊只剩 1/4 傷害且擋下彈道（貫穿／彈跳也停），技能可全額傷害。</li>
-              <li>惡魔龍段（後段出現，紅色調＋😈）：血量約 2.2 倍，會預警紅線後射火球；躲開紅線，被打中攻擊遞減（-1、-2、-3…）並短暫停火。</li>
+              <li>惡魔龍段（後段出現，紅色調＋😈）：血量約 2.2 倍，會預警紅線後射火球；躲開紅線，被打中攻擊遞減（-1、-2、-3…）並短暫停火。護盾（紫圈）先吸收傷害，打爆祭司才解除。</li>
             </ul>
           </section>
           <section>
