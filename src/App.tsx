@@ -35,13 +35,13 @@ interface SaveData {
   clearedChapter: number;
   selectedClass: ClassId;
   muted: boolean;
-  /** Pet levels by id (0 = locked); pre-pet saves default to all locked. */
+  /** Pet levels by id (0 = locked); 天竺鼠LULU is free and always >= 1. */
   pets: Record<PetId, number>;
   equippedPet: PetId | null;
   updatedAt: number;
 }
 const EMPTY_PETS: Record<PetId, number> = {
-  fireDragon: 0, thunderBird: 0, flowerFairy: 0,
+  guineaPig: 1, fireDragon: 0, thunderBird: 0, flowerFairy: 0,
   gargoyle: 0, robot: 0, owl: 0, rockGiant: 0,
 };
 function normalizePets(raw: unknown): Record<PetId, number> {
@@ -54,6 +54,8 @@ function normalizePets(raw: unknown): Record<PetId, number> {
       }
     }
   }
+  // Free starter pet: old saves (no guineaPig key, or 0) get LULU Lv.1.
+  out.guineaPig = Math.max(1, out.guineaPig);
   return out;
 }
 function normalizeEquipped(raw: unknown, pets: Record<PetId, number>): PetId | null {
@@ -70,7 +72,7 @@ const DEFAULT_SAVE: SaveData = {
   selectedClass: "archer",
   muted: false,
   pets: { ...EMPTY_PETS },
-  equippedPet: null,
+  equippedPet: "guineaPig", // free starter pet takes the field by default
   updatedAt: 0,
 };
 function loadLocalSave(): SaveData {
@@ -138,6 +140,7 @@ let gunnerShotUrl = "";
 let swordsmanSlashUrl = "";
 let petsUrl = "";
 let rockGiantUrl = "";
+let guineaPigUrl = "";
 function loadAsset(chunk: Promise<{ default: string }>, apply: (url: string) => void) {
   void chunk.then((m) => apply(m.default)).catch(() => undefined);
 }
@@ -251,6 +254,7 @@ loadAsset(import("./assets/pets"), (url) => {
 const PET_CELL_W = 208;
 const PET_CELL_H = 126;
 const PET_COL: Record<PetId, number> = {
+  guineaPig: -1, // separate atlas below
   fireDragon: 0, thunderBird: 1, flowerFairy: 2,
   gargoyle: 3, robot: 4, owl: 5,
   rockGiant: -1, // separate atlas below
@@ -268,11 +272,30 @@ loadAsset(import("./assets/rock-giant"), (url) => {
 const ROCK_CELL_W = 314;
 const ROCK_CELL_H = 188;
 const ROCK_ANCHOR_X = 104;
-// Pets never follow the hero: fixed station at the bottom-right, inside
+// 天竺鼠LULU from the user's sheet （正面 / 開心揮手 / 吃瓜子 x4 /
+// 向右跑 x4 / 向左跑 x4), cut into a 4x4 atlas of 248x184 cells in that
+// order (frame index = row * 4 + col), white background flood-keyed so
+// the white fur stays opaque, frames bottom-aligned. She is the one
+// exception to the fixed station: aura-only, she runs left/right along
+// the bottom strip between the skill buttons and stops to eat seeds.
+const guineaPigImg = new Image();
+loadAsset(import("./assets/guinea-pig"), (url) => {
+  guineaPigUrl = url;
+  guineaPigImg.src = url;
+  notifyArtArrived();
+});
+const GUINEA_CELL_W = 248;
+const GUINEA_CELL_H = 184;
+const GUINEA_Y = 604; // centre of the bottom run lane (below hero feet)
+const GUINEA_MIN_X = 132; // between the bottom-left / bottom-right
+const GUINEA_MAX_X = 288; // skill buttons, so she never hides behind one
+// Pets never follow the hero: fixed station at the bottom-right (LULU
+// excepted — she runs the bottom lane), inside
 // the last S-bend between the y=416 and y=504 road rows and above the
 // ult button (bottom-right, ~96px), so it blocks neither the skill
-// buttons nor the hero lane. When the hero drags close underneath, the
-// pet fades and shrinks aside (see draw) so they never overlap.
+// buttons nor the hero lane. Hero movement never changes the pet's
+// size or position — no shrink/shift yield, always fully opaque; the
+// hero may overlap it and the pet stays exactly as it was.
 const PET_STATION_X = 338;
 const PET_STATION_Y = 460;
 
@@ -539,6 +562,11 @@ interface Engine {
   /** Battle cast animation window (rows 2-5 of the pet atlas). */
   petAnimStart: number;
   petAnimUntil: number;
+  /** 天竺鼠LULU only: bottom-lane run target + run/eat/happy state. */
+  petX: number;
+  petTargetX: number;
+  petMode: "run" | "eat" | "happy";
+  petModeTimer: number;
   /** Per-move cumulative damage / casts / kills for the result table. */
   dmgStats: DamageStats;
   /** Dragons whose retreat already hit the s=580 floor during the
@@ -686,12 +714,49 @@ function createEngine(
     retreatDisarmed: new Set(),
     pet, petTimer: 1.2, petAuxTimer: 5, petFace: -1, petRock: null,
     petFx: [], petAnimStart: 0, petAnimUntil: 0,
+    petX: 148, petTargetX: GUINEA_MAX_X, petMode: "run", petModeTimer: 0,
   };
 }
 
 function petPos(e: Engine): { x: number; y: number } {
-  // Fixed bottom-right station with a gentle idle bob; never follows.
+  // LULU runs the bottom lane; every other pet keeps the fixed
+  // bottom-right station with a gentle idle bob. Neither follows.
+  if (e.pet?.id === "guineaPig") return { x: e.petX, y: GUINEA_Y };
   return { x: PET_STATION_X, y: PET_STATION_Y + Math.sin(e.time * 3.2) * 3 };
+}
+/** LULU's little life: run to a spot on the bottom lane, often stop to
+ *  eat sunflower seeds (front view), sometimes wave happily, then run
+ *  back the other way. Aura only — she never attacks. */
+function updateGuinea(e: Engine, dt: number): void {
+  const nextTarget = () => (e.petX < W / 2
+    ? 248 + Math.random() * (GUINEA_MAX_X - 248)
+    : GUINEA_MIN_X + Math.random() * (172 - GUINEA_MIN_X));
+  if (e.petMode === "run") {
+    const dx = e.petTargetX - e.petX;
+    const step = 58 * dt;
+    if (Math.abs(dx) <= step) {
+      e.petX = e.petTargetX;
+      if (Math.random() < 0.68) {
+        e.petMode = "eat";
+        e.petModeTimer = 2.3 + Math.random() * 1.1;
+      } else {
+        e.petTargetX = nextTarget();
+      }
+    } else {
+      e.petFace = dx > 0 ? 1 : -1;
+      e.petX += e.petFace * step;
+    }
+    return;
+  }
+  e.petModeTimer -= dt;
+  if (e.petModeTimer > 0) return;
+  if (e.petMode === "eat" && Math.random() < 0.45) {
+    e.petMode = "happy";
+    e.petModeTimer = 0.75;
+  } else {
+    e.petMode = "run";
+    e.petTargetX = nextTarget();
+  }
 }
 /** Start the pet's cast animation (side wind-up -> attack -> settle). */
 function petCastAnim(e: Engine, dur: number): void {
@@ -702,8 +767,10 @@ function currentAttack(e: Engine): number {
   const cls = CLASSES[e.cls];
   const raw = cls.attack * baseAttackMultiplier(e.baseAttackLv) + e.runBonus * 1.75; // +- orb bonus scaled with HP
   let mul = e.build.attackMul * (e.time < e.rageUntil ? 1.2 : 1);
-  // 花精靈光環： attack up for the whole run.
-  if (e.pet?.id === "flowerFairy") mul *= 1 + petPower("flowerFairy", e.pet.lv).atkPct / 100;
+  // 花精靈／天竺鼠LULU 光環： attack up for the whole run.
+  if (e.pet?.id === "flowerFairy" || e.pet?.id === "guineaPig") {
+    mul *= 1 + petPower(e.pet.id, e.pet.lv).atkPct / 100;
+  }
   // 連攜・連殺狂潮 / 背水一戰： streak and danger both raise damage.
   if (e.build.comboSurge && e.combo >= 15) mul *= 1.15;
   if (e.build.lastStand) {
@@ -933,11 +1000,11 @@ function damageSegment(
       e.dmgStats.skill3.damage += effective / 3;
       rest = (effective * 2) / 3;
     }
-    // 花精靈 attack aura: the amplified share of every hit is credited
-    // to the pet row (its fire-rate share is not, so the row understates
-    // it slightly rather than double-counting).
-    if (e.pet?.id === "flowerFairy" && source !== "pet") {
-      const auraMul = 1 + petPower("flowerFairy", e.pet.lv).atkPct / 100;
+    // 花精靈／天竺鼠LULU attack aura: the amplified share of every hit
+    // is credited to the pet row (its fire-rate share is not, so the
+    // row understates it slightly rather than double-counting).
+    if ((e.pet?.id === "flowerFairy" || e.pet?.id === "guineaPig") && source !== "pet") {
+      const auraMul = 1 + petPower(e.pet.id, e.pet.lv).atkPct / 100;
       const share = rest * (1 - 1 / auraMul);
       e.dmgStats.pet.damage += share;
       rest -= share;
@@ -1513,7 +1580,8 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
     e.fireTimer -= dt;
     if (e.fireTimer <= 0) {
       const rate = cls.fireRate * e.build.fireRateMul
-        * (e.pet?.id === "flowerFairy" ? 1 + petPower("flowerFairy", e.pet.lv).ratePct / 100 : 1)
+        * (e.pet?.id === "flowerFairy" || e.pet?.id === "guineaPig"
+          ? 1 + petPower(e.pet.id, e.pet.lv).ratePct / 100 : 1)
         * (e.time < e.catchBuffUntil ? 1.4 : 1)
         * (e.build.comboSurge && e.combo >= 15 ? 1.25 : 1);
       e.fireTimer = 1 / rate;
@@ -1890,15 +1958,17 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
     }
   }
 
-  // --- pet: fixed bottom-right station (never follows the hero),
-  // auto-attacks / buffs on its own timer, cast art flipped toward the
-  // dragon. Attack pets aim at the front / densest part already on the
+  // --- pet: fixed bottom-right station (never follows the hero; LULU
+  // runs the bottom lane instead), auto-attacks / buffs on its own
+  // timer, cast art flipped toward the dragon. Attack pets aim at the
+  // front / densest part already on the
   // path (s > 320 preferred), never the not-yet-entered tail, and pet
   // DPS is a modest share of basic DPS, so the dragon is helped back
   // but never pinned at the spawn point.
   if (e.pet) {
     const pet = e.pet;
     const power = petPower(pet.id, pet.lv);
+    if (pet.id === "guineaPig") updateGuinea(e, dt);
     const pp = petPos(e);
     // Rock giant boulder lands: AoE damage + 50% slow on everything hit.
     if (e.petRock && e.time >= e.petRock.at) {
@@ -2056,6 +2126,13 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
         e.dmgStats.pet.casts += 1;
         burst(e, pp.x, pp.y, "#f9a8d4", 12);
         addFloater(e, pp.x, pp.y - 34, `🌸 光環 攻擊+${power.atkPct.toFixed(0)}% 射速+${power.ratePct.toFixed(0)}%`, "#f9a8d4");
+      } else if (pet.id === "guineaPig") {
+        // Aura pulse only (she never attacks): the aura itself is
+        // always on in currentAttack / fire rate / settlement stars.
+        e.petAuxTimer = 6;
+        e.dmgStats.pet.casts += 1;
+        burst(e, pp.x, pp.y, "#f0b35e", 10);
+        addFloater(e, pp.x, pp.y - 46, `🐹 LULU 光環 攻擊+${power.atkPct.toFixed(1)}% 射速+${power.ratePct.toFixed(1)}% 星星+${power.starPct.toFixed(1)}%`, "#fcd9a0");
       } else if (pet.id === "gargoyle") {
         e.petAuxTimer = power.shieldCd;
         if (e.shieldCharges < 2) {
@@ -3017,13 +3094,15 @@ function drawGame(ctx: CanvasRenderingContext2D, e: Engine) {
     ctx.fill();
   }
 
-  // Pet at its fixed bottom-right station, from the user's sheets:
-  // back-view idle, cast frames while its action plays, flipped toward
-  // the dragon. Evolution stage grows the body and adds light effects
-  // (orbiting starlight / light wings / halo, no emoji); buff pets show
-  // a pulsing aura ring so the buff reads at a glance. When the hero
-  // drags into the bottom-right corner the pet fades/shrinks aside so
-  // the two never overlap or block the hero's view.
+  // Pet from the user's sheets: fixed bottom-right station, back-view
+  // idle, cast frames while its action plays, flipped toward the
+  // dragon — except LULU, who runs left/right along the bottom lane
+  // (native left/right run frames, front view while eating seeds).
+  // Evolution stage grows the body and adds light effects (orbiting
+  // starlight / light wings / halo, no emoji); buff pets show a pulsing
+  // aura ring so the buff reads at a glance. Hero movement never
+  // changes the pet's size or position (no shrink/shift yield) and it
+  // is always fully opaque — the hero may overlap it.
   for (const fx of e.petFx) {
     const t = Math.max(0, (fx.until - e.time) / 0.45);
     ctx.save();
@@ -3067,20 +3146,27 @@ function drawGame(ctx: CanvasRenderingContext2D, e: Engine) {
   if (e.pet) {
     const def = PETS[e.pet.id];
     const { stage } = petStage(e.pet.lv);
-    const pp = petPos(e);
+    const base = petPos(e);
     const isRock = e.pet.id === "rockGiant";
-    // Hero proximity yield: fade to 25% and shrink to 82% when the hero
-    // is dragged right under the station, full size/opacity beyond 110px.
-    const yieldF = Math.max(0, Math.min(1, (Math.abs(e.heroX - pp.x) - 40) / 70));
-    const petAlpha = 0.25 + 0.75 * yieldF;
-    const petScale = 0.82 + 0.18 * yieldF;
+    const isGuinea = e.pet.id === "guineaPig";
+    // Fixed size and position: hero movement never shrinks or shifts
+    // the pet (station pets stay at their station; LULU keeps running
+    // her own lane route), and it is always drawn fully opaque. The
+    // hero may overlap the pet — the pet does not react.
+    const pp = base;
     // Same cell aspect as the menu portrait; body grows with stage.
-    const dw = (isRock ? 138 + stage * 9 : 112 + stage * 10) * petScale;
-    const dh = isRock ? (dw * ROCK_CELL_H) / ROCK_CELL_W : (dw * PET_CELL_H) / PET_CELL_W;
+    // LULU is smaller (a guinea pig at the hero's feet); her front-view
+    // eat/happy frames get a touch more width than the run frames.
+    const dw = isGuinea
+      ? (e.petMode === "run" ? 88 + stage * 6 : 94 + stage * 5)
+      : isRock ? 138 + stage * 9 : 112 + stage * 10;
+    const dh = isGuinea
+      ? (dw * GUINEA_CELL_H) / GUINEA_CELL_W
+      : isRock ? (dw * ROCK_CELL_H) / ROCK_CELL_W : (dw * PET_CELL_H) / PET_CELL_W;
     ctx.save();
-    ctx.globalAlpha = petAlpha;
+    ctx.globalAlpha = 1; // pet body always fully opaque
     ctx.beginPath();
-    ctx.ellipse(pp.x, pp.y + dh / 2 - 2, 20 + stage * 3, 5, 0, 0, Math.PI * 2);
+    ctx.ellipse(pp.x, isGuinea ? 632 : pp.y + dh / 2 - 2, (isGuinea ? 30 : 20) + stage * 3, 5, 0, 0, Math.PI * 2);
     ctx.fillStyle = "rgba(0,0,0,0.35)";
     ctx.fill();
     const glow = ctx.createRadialGradient(pp.x, pp.y, 2, pp.x, pp.y, dw * 0.52);
@@ -3093,14 +3179,14 @@ function drawGame(ctx: CanvasRenderingContext2D, e: Engine) {
     if (def.role === "buff") {
       const pulse = 1 + Math.sin(e.time * 4) * 0.08;
       ctx.strokeStyle = def.color;
-      ctx.globalAlpha = 0.65 * petAlpha;
+      ctx.globalAlpha = 0.65;
       ctx.lineWidth = 2.5;
       ctx.setLineDash([6, 7]);
       ctx.beginPath();
       ctx.arc(pp.x, pp.y, dw * 0.4 * pulse, 0, Math.PI * 2);
       ctx.stroke();
       ctx.setLineDash([]);
-      ctx.globalAlpha = petAlpha;
+      ctx.globalAlpha = 1;
     }
     // 進化光翼 (stage >= 2): soft light wings behind the body.
     if (stage >= 2) {
@@ -3121,7 +3207,9 @@ function drawGame(ctx: CanvasRenderingContext2D, e: Engine) {
     }
     // Frame: back-view idle; while casting, side wind-up -> attack
     // frames -> settle. Attack art faces right; flip it toward the
-    // dragon (petFace is set from the cast target).
+    // dragon (petFace is set from the cast target). LULU instead plays
+    // her native run cycle toward her target, front-view seed-eating
+    // frames while stopped, and the happy wave after a snack.
     let row = 1;
     if (e.time < e.petAnimUntil) {
       const span = Math.max(0.01, e.petAnimUntil - e.petAnimStart);
@@ -3131,12 +3219,27 @@ function drawGame(ctx: CanvasRenderingContext2D, e: Engine) {
         ? (t < 0.34 ? 2 : t < 0.58 ? 3 : t < 0.82 ? 4 : 5)
         : (t < 0.18 ? 2 : t < 0.55 ? 3 : t < 0.85 ? 4 : 5);
     }
-    const petImg = isRock ? rockGiantImg : petsImg;
+    const guineaFrame = e.petMode === "happy"
+      ? 1
+      : e.petMode === "eat"
+        ? ([2, 3, 2, 3, 4, 5][Math.floor(e.time / 0.36) % 6] ?? 2)
+        : (e.petFace > 0 ? 6 : 10) + (Math.floor(e.time / 0.13) % 4);
+    const petImg = isGuinea ? guineaPigImg : isRock ? rockGiantImg : petsImg;
     if (petImg.complete && petImg.naturalWidth > 0) {
       ctx.save();
       ctx.translate(pp.x, pp.y);
-      if (e.petFace < 0) ctx.scale(-1, 1);
-      if (isRock) {
+      if (!isGuinea && e.petFace < 0) ctx.scale(-1, 1);
+      if (isGuinea) {
+        // Bottom-anchored on the lane floor; run/eat frames already
+        // face the right way, so no flipping.
+        ctx.drawImage(
+          petImg,
+          (guineaFrame % 4) * GUINEA_CELL_W,
+          Math.floor(guineaFrame / 4) * GUINEA_CELL_H,
+          GUINEA_CELL_W, GUINEA_CELL_H,
+          -dw / 2, 634 - dh - pp.y, dw, dh,
+        );
+      } else if (isRock) {
         // Body centre anchored at ROCK_ANCHOR_X in the cell.
         ctx.drawImage(
           petImg,
@@ -3166,7 +3269,7 @@ function drawGame(ctx: CanvasRenderingContext2D, e: Engine) {
         const sy = pp.y + Math.sin(a) * dh * 0.52;
         const r = 4.5 + Math.sin(e.time * 5 + i * 1.7) * 1.4;
         ctx.save();
-        ctx.globalAlpha = 0.85 * petAlpha;
+        ctx.globalAlpha = 0.85;
         ctx.fillStyle = "#fff7d6";
         ctx.shadowColor = def.color;
         ctx.shadowBlur = 7;
@@ -3198,12 +3301,13 @@ function drawGame(ctx: CanvasRenderingContext2D, e: Engine) {
     ctx.font = "900 10px sans-serif";
     const label = `Lv.${e.pet.lv}`;
     const wLabel = ctx.measureText(label).width + 10;
+    const labelY = isGuinea ? 634 - dh - 14 : pp.y + dh * 0.4;
     ctx.fillStyle = "rgba(0,0,0,0.65)";
     ctx.beginPath();
-    ctx.roundRect(pp.x - wLabel / 2, pp.y + dh * 0.4, wLabel, 15, 7);
+    ctx.roundRect(pp.x - wLabel / 2, labelY, wLabel, 15, 7);
     ctx.fill();
     ctx.fillStyle = def.color;
-    ctx.fillText(label, pp.x, pp.y + dh * 0.4 + 8);
+    ctx.fillText(label, pp.x, labelY + 8);
     ctx.restore();
     ctx.textBaseline = "alphabetic";
   }
@@ -3382,7 +3486,7 @@ interface HudState {
 
 /** One row of the end-of-run damage table. */
 interface DamageRow {
-  id: DamageSource; label: string; color: string;
+  id: DamageSource; label: string; color: string; castLabel: string;
   damage: number; casts: number; kills: number;
 }
 /** Rows for the result table: basic attack always, then every skill /
@@ -3392,32 +3496,38 @@ interface DamageRow {
 function damageRows(e: Engine): DamageRow[] {
   const cls = CLASSES[e.cls];
   const b = e.build;
-  const defs: Array<{ id: DamageSource; label: string; color: string; show: boolean }> = [
+  const defs: Array<{ id: DamageSource; label: string; color: string; castLabel: string; show: boolean }> = [
     {
       id: "basic",
       label: `基礎攻擊・${e.cls === "swordsman" && b.swordLv >= 1 ? "劍氣" : cls.projectile}`,
-      color: cls.color, show: true,
+      color: cls.color, castLabel: "射擊", show: true,
     },
-    { id: "skill2", label: cls.skill2.name, color: "#34d399", show: b.hasSkill2 },
-    { id: "skill3", label: cls.skill3.name, color: "#38bdf8", show: b.hasSkill3 },
+    { id: "skill2", label: cls.skill2.name, color: "#34d399", castLabel: "施放", show: b.hasSkill2 },
+    { id: "skill3", label: cls.skill3.name, color: "#38bdf8", castLabel: "施放", show: b.hasSkill3 },
     {
       id: "extra", label: cls.extraSkill?.name ?? "狙擊槍",
-      color: "#fbbf24", show: Boolean(cls.extraSkill) && b.hasSniper,
+      color: "#fbbf24", castLabel: "施放", show: Boolean(cls.extraSkill) && b.hasSniper,
     },
-    { id: "ult", label: `大招・${cls.ult.name}`, color: "#f87171", show: b.hasUlt },
+    { id: "ult", label: `大招・${cls.ult.name}`, color: "#f87171", castLabel: "施放", show: b.hasUlt },
     {
       id: "pet",
       label: e.pet ? `寵物・${PETS[e.pet.id].name} Lv.${e.pet.lv}` : "寵物",
       color: e.pet ? PETS[e.pet.id].color : "#f9a8d4",
+      // Aura pets never attack: their row is the aura's damage share
+      // and the count is aura pulses; the gargoyle counts shields.
+      castLabel: e.pet?.id === "flowerFairy" || e.pet?.id === "guineaPig"
+        ? "光環脈衝"
+        : e.pet?.id === "gargoyle" ? "護盾" : "出手",
       show: e.pet !== null,
     },
-    { id: "critBoom", label: "連攜・暴擊爆炸", color: "#fde047", show: b.critBoom },
-    { id: "killChain", label: "連攜・擊殺閃電", color: "#facc15", show: b.chainLightning },
+    { id: "critBoom", label: "連攜・暴擊爆炸", color: "#fde047", castLabel: "觸發", show: b.critBoom },
+    { id: "killChain", label: "連攜・擊殺閃電", color: "#facc15", castLabel: "觸發", show: b.chainLightning },
   ];
   return defs
     .filter((d) => d.show)
     .map((d) => ({
-      id: d.id, label: d.label, color: d.color, ...e.dmgStats[d.id],
+      id: d.id, label: d.label, color: d.color, castLabel: d.castLabel,
+      ...e.dmgStats[d.id],
     }))
     .sort((a, b2) => b2.damage - a.damage);
 }
@@ -3427,6 +3537,8 @@ function damageRows(e: Engine): DamageRow[] {
 function petEffectText(id: PetId, lv: number): string {
   const pw = petPower(id, lv);
   switch (id) {
+    case "guineaPig":
+      return `免費光環（不會攻擊）：全程攻擊 +${pw.atkPct.toFixed(1)}%、射速 +${pw.ratePct.toFixed(1)}%、結算星星 +${pw.starPct.toFixed(1)}%；戰鬥中在底部左右跑、偶爾停下吃瓜子`;
     case "fireDragon":
       return `每 ${pw.cd} 秒噴火：密集處半徑 ${Math.round(pw.radius)} 內每段 ${pw.mul.toFixed(2)} 倍攻擊傷害`;
     case "thunderBird":
@@ -3444,7 +3556,8 @@ function petEffectText(id: PetId, lv: number): string {
   }
 }
 
-/** Menu pet portrait: front view (row 0 of the pet atlas) over a
+/** Menu pet portrait: front view (row 0 of the pet atlas; LULU's front
+ *  frame) over a
  *  role-coloured medallion. Evolution is light, not emoji: stage 1
  *  starlight diamonds, stage 2 light wings, stage 3 golden halo;
  *  the sprite also grows slightly per stage. Locked pets are greyed. */
@@ -3452,10 +3565,14 @@ function PetAvatar({ id, lv, size = 76 }: { id: PetId; lv: number; size?: number
   const def = PETS[id];
   const { stage, label } = petStage(Math.max(1, lv));
   const spriteH = size * (0.84 + stage * 0.05);
-  // Rock giant front frame lives in its own atlas; show the body window
-  // (cell x 0..214 of 314) instead of the whole wide throw cell.
+  // Rock giant / LULU front frames live in their own atlases; show the
+  // body window instead of the whole wide cell (rock: cell x 0..214 of
+  // 314; LULU: centred 132px window of her 248px cell).
   const isRock = id === "rockGiant";
-  const spriteW = isRock ? (spriteH * 214) / ROCK_CELL_H : (spriteH * PET_CELL_W) / PET_CELL_H;
+  const isGuinea = id === "guineaPig";
+  const spriteW = isGuinea
+    ? (spriteH * 132) / GUINEA_CELL_H
+    : isRock ? (spriteH * 214) / ROCK_CELL_H : (spriteH * PET_CELL_W) / PET_CELL_H;
   const unlocked = lv > 0;
   return (
     <span
@@ -3497,9 +3614,11 @@ function PetAvatar({ id, lv, size = 76 }: { id: PetId; lv: number; size?: number
         className="relative"
         style={{
           width: spriteW, height: spriteH,
-          backgroundImage: `url(${isRock ? rockGiantUrl : petsUrl})`,
-          backgroundSize: isRock ? "880% 100%" : "600% 600%",
-          backgroundPosition: isRock ? "0% 0%" : `${PET_COL[id] * 20}% 0%`,
+          backgroundImage: `url(${isGuinea ? guineaPigUrl : isRock ? rockGiantUrl : petsUrl})`,
+          backgroundSize: isGuinea ? "752% 400%" : isRock ? "880% 100%" : "600% 600%",
+          backgroundPosition: isGuinea
+            ? "6.7% 0%"
+            : isRock ? "0% 0%" : `${PET_COL[id] * 20}% 0%`,
           backgroundRepeat: "no-repeat",
           opacity: unlocked ? 1 : 0.6,
           filter: unlocked
@@ -3554,7 +3673,7 @@ export function App() {
   const [paused, setPaused] = useState(false);
   const [result, setResult] = useState<{
     win: boolean; stars: number; kills: number; time: number;
-    firstClear: boolean; demonStage: boolean; bestCombo: number; owlStarPct: number;
+    firstClear: boolean; demonStage: boolean; bestCombo: number; petStarText: string;
     damage: DamageRow[]; totalDamage: number;
   } | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
@@ -3687,14 +3806,17 @@ export function App() {
         const baseStars = (e.over === "win"
           ? firstClear ? info.firstClearStars : info.replayStars
           : Math.min(6, Math.floor(e.kills / 50))) + e.bonusStars;
-        const owlMul = e.pet?.id === "owl"
-          ? 1 + petPower("owl", e.pet.lv).starPct / 100 : 1;
-        const stars = Math.round(baseStars * (e.demonStage ? 1.5 : 1) * owlMul);
+        const starPet = e.pet?.id === "owl" || e.pet?.id === "guineaPig" ? e.pet : null;
+        const petStarMul = starPet
+          ? 1 + petPower(starPet.id, starPet.lv).starPct / 100 : 1;
+        const stars = Math.round(baseStars * (e.demonStage ? 1.5 : 1) * petStarMul);
         const damage = damageRows(e);
         setResult({
           win: e.over === "win", stars, kills: e.kills, time: e.time,
           firstClear, demonStage: e.demonStage, bestCombo: e.bestCombo,
-          owlStarPct: e.pet?.id === "owl" ? petPower("owl", e.pet.lv).starPct : 0,
+          petStarText: starPet
+            ? `${PETS[starPet.id].emoji} ${PETS[starPet.id].name}星星 +${petPower(starPet.id, starPet.lv).starPct.toFixed(1)}%`
+            : "",
           damage, totalDamage: damage.reduce((sum, r) => sum + r.damage, 0),
         });
         updateSave({
@@ -4069,7 +4191,7 @@ export function App() {
               </h2>
               <p className="mt-2 text-sm text-[var(--dim)]">
                 第 {chapter} 章・擊殺 {result.kills}・用時 {Math.floor(result.time / 60)} 分 {Math.floor(result.time % 60)} 秒
-                {result.firstClear ? "・首次通關" : ""}{result.demonStage ? "・惡魔關卡獎勵 x1.5" : ""}{result.owlStarPct > 0 ? `・🦉 貓頭鷹星星 +${result.owlStarPct.toFixed(1)}%` : ""}・最高 {result.bestCombo} 連殺
+                {result.firstClear ? "・首次通關" : ""}{result.demonStage ? "・惡魔關卡獎勵 x1.5" : ""}{result.petStarText ? `・${result.petStarText}` : ""}・最高 {result.bestCombo} 連殺
               </p>
               <p className="mt-2 text-lg font-black text-amber-300">★ +{result.stars}</p>
               <div className="mt-3 text-left" aria-label="招式累計傷害表">
@@ -4099,7 +4221,7 @@ export function App() {
                           />
                         </div>
                         <p className="mt-0.5 text-xs text-[var(--dim)]">
-                          {row.id === "basic" ? "射擊" : row.id === "pet" ? "出手" : row.id === "critBoom" || row.id === "killChain" ? "觸發" : "施放"} {row.casts} 次・擊殺 {row.kills}
+                          {row.castLabel} {row.casts} 次・擊殺 {row.kills}
                           {row.damage <= 0 ? "・本局無傷害" : ""}
                         </p>
                       </div>
@@ -4107,7 +4229,7 @@ export function App() {
                   })}
                 </div>
                 <p className="mt-3 text-[11px] leading-4 text-[var(--dim)]">
-                  多重／貫穿／彈跳／劍氣濺射計入基礎攻擊；持續技能、連鎖與集結爆發計入該技能；標記增傷與爆炸計入標記技能；寵物傷害獨立一列（花精靈列的是光環增傷份額，石像鬼不打怪、列的是護盾次數，岩石巨人列投石傷害）。傷害以實際扣掉的血量＋護盾計算，溢傷不計，各招加總即總傷。
+                  多重／貫穿／彈跳／劍氣濺射計入基礎攻擊；持續技能、連鎖與集結爆發計入該技能；標記增傷與爆炸計入標記技能；寵物傷害獨立一列（花精靈與天竺鼠LULU列的是光環增傷份額、次數是光環脈衝，石像鬼不打怪、列的是護盾次數，岩石巨人列投石傷害）。傷害以實際扣掉的血量＋護盾計算，溢傷不計，各招加總即總傷。
                 </p>
               </div>
               <div className="mt-5 grid gap-2">
@@ -4176,8 +4298,9 @@ export function App() {
         <section aria-label="寵物頁">
           <h1 className="mt-4 text-lg font-black">寵物夥伴（裝備一隻上場）</h1>
           <p className="mt-1 text-sm leading-6 text-[var(--dim)]">
-            攻擊型自動打怪、Buff 型專心加成、均衡型兩邊都沾。寵物固定站在畫面右下角默默自動出手（不跟隨主角、不擋技能鈕，主角靠近時會淡出讓位），傷害在結算表獨立一列；
-            用星星解鎖與升級（最高 Lv.{PET_MAX_LV}），Lv.4 成長（星光）、Lv.7 進化（光翼）、Lv.10 完全體（光環）外觀光效會變，體型也變大。選單看正面、戰鬥中背面待機，出手時朝龍的方向播攻擊動作。
+            攻擊型自動打怪、Buff 型專心加成、均衡型兩邊都沾。寵物固定站在畫面右下角默默自動出手（不跟隨主角、不擋技能鈕；大小與位置固定，主角移動靠近也不會縮小或移位，保持不透明），傷害在結算表獨立一列；
+            例外是免費寵物天竺鼠LULU：開局就解鎖、只有光環不會攻擊，戰鬥中照自己的路線在畫面底部左右跑來跑去、偶爾停下吃瓜子，主角移動不會影響她的大小與位置（保持不透明）。
+            用星星解鎖與升級（最高 Lv.{PET_MAX_LV}，LULU 升級半價），Lv.4 成長（星光）、Lv.7 進化（光翼）、Lv.10 完全體（光環）外觀光效會變，體型也變大。選單看正面、戰鬥中背面待機，出手時朝龍的方向播攻擊動作（LULU 選單正面、戰鬥側面跑／正面吃瓜子）。
           </p>
           {save.equippedPet && (save.pets[save.equippedPet] ?? 0) > 0 ? (
             <div className="mt-3 flex items-center gap-3 rounded-2xl bg-[var(--surface)] p-3">
@@ -4199,7 +4322,7 @@ export function App() {
             </div>
           ) : (
             <p className="mt-3 rounded-2xl bg-[var(--surface)] p-3 text-sm text-[var(--dim)]">
-              尚未裝備寵物：解鎖一隻後點「裝備上場」，下一局就會站在右下角幫你打。
+              尚未裝備寵物：天竺鼠LULU 已免費解鎖，點她的「裝備上場」下一局就開光環陪跑；其他寵物解鎖後站在右下角幫你打。
             </p>
           )}
           {(["attack", "buff", "balanced"] as const).map((role) => (
@@ -4213,7 +4336,7 @@ export function App() {
                   const lv = save.pets[id] ?? 0;
                   const equipped = save.equippedPet === id && lv > 0;
                   const chapterOk = save.clearedChapter >= def.unlockChapter;
-                  const upCost = petUpgradeCost(lv);
+                  const upCost = petUpgradeCost(lv, id);
                   return (
                     <article
                       key={id}
@@ -4229,6 +4352,11 @@ export function App() {
                             <span className="ml-1.5 rounded-md bg-black/40 px-1.5 py-0.5 text-xs font-bold text-[var(--dim)]">
                               {def.roleLabel}
                             </span>
+                            {def.unlockStars === 0 && (
+                              <span className="ml-1.5 rounded-md bg-emerald-500/25 px-1.5 py-0.5 text-xs font-black text-emerald-300">
+                                免費解鎖
+                              </span>
+                            )}
                             {equipped && <span className="ml-1.5 text-xs font-black text-amber-300">上場中</span>}
                           </p>
                           <p className="mt-0.5 text-xs leading-5 text-[var(--dim)]">{def.desc}</p>
@@ -4330,7 +4458,7 @@ export function App() {
             </div>
           ))}
           <p className="mt-4 text-xs leading-5 text-[var(--dim)]">
-            寵物等級與上場選擇自動存在瀏覽器的 localStorage，舊存檔不受影響。攻擊寵物只打已進場的龍段、傷害是普攻的輔助份額，不會把龍堵在出生點。
+            寵物等級與上場選擇自動存在瀏覽器的 localStorage，舊存檔不受影響（LULU 會自動以 Lv.1 加入）。攻擊寵物只打已進場的龍段、傷害是普攻的輔助份額，不會把龍堵在出生點；LULU 不攻擊，光環增傷列在結算表的寵物列。
           </p>
         </section>
       ) : (
@@ -4398,7 +4526,7 @@ export function App() {
         >
           {save.equippedPet && (save.pets[save.equippedPet] ?? 0) > 0
             ? <>🐾 寵物上場中：{PETS[save.equippedPet].emoji} {PETS[save.equippedPet].name} Lv.{save.pets[save.equippedPet]}（{PETS[save.equippedPet].roleLabel}）— 點我換寵物／升級</>
-            : <>🐾 還沒帶寵物：攻擊／Buff／均衡共 7 隻，點我去解鎖一隻站右下角幫打</>}
+            : <>🐾 還沒帶寵物：天竺鼠LULU 免費已解鎖（光環陪跑吃瓜子），攻擊／Buff／均衡全部共 8 隻，點我去裝備一隻上場</>}
         </button>
         <p className="text-[var(--dim)]">
           除基本攻擊外技能都有冷卻、不能連放，全部手動按鈕釋放（狙擊槍／閃電鏈自動）；龍血是指數曲線（前期低清得爽、後段跳倍數到數千），普攻後段只剩鋪墊，要靠技能重複疊層（傷害／範圍／冷卻可疊 5 層）與集結質變：集結 3 層技能傷害提升、6 層技能命中減速、9 層技能擊殺返還冷卻、12 層開技能觸發 5 秒集結爆發。留技能等護盾祭司／寶箱龍／惡魔炮擊階段一起開，爆發窗打穿。
@@ -4543,9 +4671,9 @@ export function App() {
             <h3 className="font-black text-[var(--text)]">寵物夥伴（主畫面「🐾 寵物」頁）</h3>
             <ul className="list-disc pl-5">
               <li><b>攻擊型</b>：小火龍（★30，每 2.4 秒噴火燒密集處一圈）、雷鳥（★100＋通關 2 章，每 3 秒閃電連鎖多段）。</li>
-              <li><b>Buff 型</b>：花精靈（★30，光環攻擊＋射速）、石像鬼（★100＋通關 2 章，全場龍減速、綠球磁吸、定期護盾）。</li>
+              <li><b>Buff 型</b>：天竺鼠LULU（免費、開局解鎖，只有光環不會攻擊：攻擊／射速／結算星星小幅提升，升級半價；戰鬥中在底部左右跑、偶爾停下吃瓜子）、花精靈（★30，光環攻擊＋射速）、石像鬼（★100＋通關 2 章，全場龍減速、綠球磁吸、定期護盾）。</li>
               <li><b>均衡型</b>：小機器人（★30，常駐射擊＋定期縮短技能冷卻）、貓頭鷹（★80＋通關 1 章，俯衝龍頭＋暴擊與星星加成）、岩石巨人（均衡／坦克型，★120＋通關 3 章，每 3.2 秒投石密集處範圍傷害＋命中減速 50%，開局護盾 +1 且定期補盾擋紅球／火球懲罰一次）。</li>
-              <li>裝備一隻上場，固定站在畫面右下角默默自動出手（不跟隨主角、不擋技能鈕，主角靠近會淡出讓位；戰鬥中背面待機、出手朝龍播攻擊動作）；星星升級至 Lv.10，Lv.4 成長星光／Lv.7 進化光翼／Lv.10 完全體光環。寵物傷害在結算表獨立一列（花精靈列光環增傷份額）。</li>
+              <li>裝備一隻上場，固定站在畫面右下角默默自動出手（不跟隨主角、不擋技能鈕；大小與位置固定，主角移動靠近也不縮小不移位、保持不透明；戰鬥中背面待機、出手朝龍播攻擊動作）；LULU 例外，照自己的路線在畫面底部左右跑／吃瓜子，主角移動不影響她的大小與位置（保持不透明）。星星升級至 Lv.10，Lv.4 成長星光／Lv.7 進化光翼／Lv.10 完全體光環。寵物傷害在結算表獨立一列（花精靈與 LULU 列光環增傷份額）。</li>
             </ul>
           </section>
           <section>

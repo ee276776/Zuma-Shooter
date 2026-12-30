@@ -615,12 +615,13 @@ export function applyTalent(build: BattleBuild, id: TalentId): BattleBuild {
 // 寵物系統 (out of battle): equip ONE pet; in battle it stands at a
 // fixed bottom-right station (never follows the hero, fades aside when
 // the hero comes close) and auto-attacks / buffs. Three roles:
-// attack （小火龍範圍噴火 / 雷鳥閃電連鎖）, buff （花精靈攻擊+射速光環 /
+// attack （小火龍範圍噴火 / 雷鳥閃電連鎖）, buff （天竺鼠LULU免費光環、
+// 不攻擊，戰鬥底部左右跑／吃瓜子 / 花精靈攻擊+射速光環 /
 // 石像鬼龍減速+磁吸+護盾）, balanced （小機器人射擊+冷卻縮短 /
 // 貓頭鷹暴擊+星星加成 / 岩石巨人投石減速+護盾坦克）. Art: pets.png
-// (first six) + rock-giant.png, cut from the user's sheets.
+// (first six) + rock-giant.png + guinea-pig.png, cut from the user's sheets.
 export type PetId =
-  | "fireDragon" | "thunderBird" | "flowerFairy"
+  | "guineaPig" | "fireDragon" | "thunderBird" | "flowerFairy"
   | "gargoyle" | "robot" | "owl" | "rockGiant";
 export type PetRole = "attack" | "buff" | "balanced";
 
@@ -640,6 +641,12 @@ export interface PetDef {
 }
 
 export const PETS: Record<PetId, PetDef> = {
+  guineaPig: {
+    id: "guineaPig", name: "天竺鼠LULU", role: "buff", roleLabel: "Buff 型・免費",
+    emoji: "🐹", color: "#f0b35e",
+    desc: "免費寵物、開局就解鎖：不會攻擊，只開光環（攻擊／射速／結算星星小幅提升，升級星星半價）；戰鬥中在畫面底部左右跑來跑去，偶爾停下吃瓜子，主角靠近會淡出不擋視線",
+    unlockStars: 0, unlockChapter: 0,
+  },
   fireDragon: {
     id: "fireDragon", name: "小火龍", role: "attack", roleLabel: "攻擊型",
     emoji: "🐲", color: "#f97316",
@@ -684,14 +691,16 @@ export const PETS: Record<PetId, PetDef> = {
   },
 };
 export const PET_IDS: PetId[] = [
-  "fireDragon", "thunderBird", "flowerFairy", "gargoyle", "robot", "owl",
-  "rockGiant",
+  "guineaPig", "fireDragon", "thunderBird", "flowerFairy", "gargoyle",
+  "robot", "owl", "rockGiant",
 ];
 export const PET_MAX_LV = 10;
-/** Star cost to raise a pet from lv to lv+1 (null at max). */
-export function petUpgradeCost(lv: number): number | null {
+/** Star cost to raise a pet from lv to lv+1 (null at max).
+ *  天竺鼠LULU is the free starter pet: upgrades cost half. */
+export function petUpgradeCost(lv: number, id?: PetId): number | null {
   if (lv < 1 || lv >= PET_MAX_LV) return null;
-  return 12 + lv * 9;
+  const cost = 12 + lv * 9;
+  return id === "guineaPig" ? Math.ceil(cost / 2) : cost;
 }
 /** Evolution stage by level: appearance grows at Lv.4 / 7 / 10. */
 export function petStage(lv: number): { stage: number; label: string } {
@@ -731,6 +740,13 @@ export function petPower(id: PetId, lv: number): PetPower {
     slowPct: 0, slowDur: 0, shieldCd: 0, refund: 0, critPct: 0, starPct: 0,
   };
   switch (id) {
+    case "guineaPig":
+      // Free aura-only starter: weaker combat aura than the paid flower
+      // fairy, plus a small settlement-star bonus; never attacks.
+      return {
+        ...base, atkPct: 3.5 + 0.75 * t, ratePct: 3 + 0.65 * t,
+        starPct: 4 + 0.9 * t,
+      };
     case "fireDragon":
       return { ...base, cd: 2.4, mul: 0.55 + 0.09 * t, radius: 58 + 3 * t };
     case "thunderBird":
