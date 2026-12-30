@@ -50,6 +50,7 @@ function loadLocalSave(): SaveData {
       clearedChapter: Math.max(0, Math.floor(parsed.clearedChapter ?? 0)),
       selectedClass:
         parsed.selectedClass === "gunner" || parsed.selectedClass === "swordsman"
+          || parsed.selectedClass === "mage"
           ? parsed.selectedClass
           : "archer",
       muted: parsed.muted === true,
@@ -65,6 +66,9 @@ const SHEETS: Record<ClassId, { cellW: number; cellH: number; frames: number; or
   archer: { cellW: 216, cellH: 248, frames: 21, originX: 0.5 },
   gunner: { cellW: 225, cellH: 219, frames: 18, originX: 69 / 225 },
   swordsman: { cellW: 252, cellH: 240, frames: 18, originX: 0.42 },
+  // Mage: 18 side-view frames cut from the user's sheet (6x3 grid,
+  // component-isolated so staff/effects never bleed into neighbours).
+  mage: { cellW: 264, cellH: 242, frames: 18, originX: 0.44 },
 };
 // Images start empty and fill in as their chunks arrive; every draw site
 // already guards on complete/naturalWidth, so a late chunk just pops in.
@@ -72,18 +76,21 @@ const sheetImgs: Record<ClassId, HTMLImageElement> = {
   archer: new Image(),
   gunner: new Image(),
   swordsman: new Image(),
+  mage: new Image(),
 };
 const arrowImg = new Image();
 const dragonImg = new Image();
-// Menu class portraits use the sheet URLs as CSS backgrounds; notify React
-// when they land so the home screen re-renders with the art.
-const sheetUrls: Partial<Record<ClassId, string>> = {};
-let sheetUrlsVersion = 0;
-const sheetUrlListeners = new Set<() => void>();
-function subscribeSheetUrls(listener: () => void): () => void {
-  sheetUrlListeners.add(listener);
+/** Front-facing portraits for the class-select screen, cut from the
+ *  user's four-class sheet (text + ground shadow removed, equal height).
+ *  Filled in as their chunks arrive; notify React so the home screen
+ *  re-renders with the art. */
+const PORTRAITS: Partial<Record<ClassId, string>> = {};
+let portraitVersion = 0;
+const portraitListeners = new Set<() => void>();
+function subscribePortraits(listener: () => void): () => void {
+  portraitListeners.add(listener);
   return () => {
-    sheetUrlListeners.delete(listener);
+    portraitListeners.delete(listener);
   };
 }
 let gunnerShotUrl = "";
@@ -94,15 +101,24 @@ function loadAsset(chunk: Promise<{ default: string }>, apply: (url: string) => 
 function loadSheet(id: ClassId, chunk: Promise<{ default: string }>) {
   loadAsset(chunk, (url) => {
     sheetImgs[id].src = url;
-    sheetUrls[id] = url;
-    sheetUrlsVersion += 1;
-    sheetUrlListeners.forEach((listener) => listener());
+  });
+}
+function loadPortrait(id: ClassId, chunk: Promise<{ default: string }>) {
+  loadAsset(chunk, (url) => {
+    PORTRAITS[id] = url;
+    portraitVersion += 1;
+    portraitListeners.forEach((listener) => listener());
   });
 }
 // Literal specifiers only: the bundler needs them static to split chunks.
 loadSheet("archer", import("./assets/archer"));
 loadSheet("gunner", import("./assets/gunner"));
 loadSheet("swordsman", import("./assets/swordsman"));
+loadSheet("mage", import("./assets/mage"));
+loadPortrait("archer", import("./assets/portrait-archer"));
+loadPortrait("gunner", import("./assets/portrait-gunner"));
+loadPortrait("swordsman", import("./assets/portrait-swordsman"));
+loadPortrait("mage", import("./assets/portrait-mage"));
 loadAsset(import("./assets/arrow"), (url) => {
   arrowImg.src = url;
 });
@@ -330,9 +346,11 @@ interface SniperAnim { x: number; y: number; start: number; hitDone: boolean }
  *  vertically from the cast position; column damage is applied once,
  *  when the pierce frame (Frame 06) shows. */
 interface UltAnim {
-  cls: "archer" | "swordsman"; x: number; width: number; dmg: number;
+  cls: "archer" | "swordsman" | "mage"; x: number; width: number; dmg: number;
   start: number; hitDone: boolean;
 }
+/** Mage 閃電鏈 visual: jagged polyline hero -> chained segments. */
+interface ChainFx { pts: Array<{ x: number; y: number }>; until: number }
 
 interface Engine {
   cls: ClassId;
@@ -364,6 +382,7 @@ interface Engine {
   ultReadyAt: number;
   sniperReadyAt: number;
   sniperAnim: SniperAnim | null;
+  chainFx: ChainFx[];
   grenades: Grenade[];
   robotsUntil: number;
   robotsStart: number;
@@ -507,7 +526,7 @@ function createEngine(cls: ClassId, chapter: number, baseAttackLv: number, demon
     ultAnim: null, heroX: W / 2, heroTargetX: W / 2, time: 0, fireTimer: 0.4,
     fireAnim: 0, kills: 0, total, battleLv: 1, killsIntoLv: 0, pendingLevels: 0,
     runBonus: 0, demonPenalty: 0, stunUntil: 0, skill2ReadyAt: 0, ultReadyAt: 0,
-    sniperReadyAt: 0, sniperAnim: null, grenades: [], robotsUntil: 0, robotsStart: 0, robotFireAt: 0,
+    sniperReadyAt: 0, sniperAnim: null, chainFx: [], grenades: [], robotsUntil: 0, robotsStart: 0, robotFireAt: 0,
     speedMul: 1, demonStage, phaseIdx: -1, phaseName: "", phaseDesc: "",
     phaseKillsStart: 0, banner: "", bannerUntil: 0, combo: 0, comboUntil: 0,
     bestCombo: 0, shieldCharges: baseAttackLv >= 10 ? 1 : 0, rageUntil: 0,
@@ -603,6 +622,10 @@ function playShot(cls: ClassId, muted: boolean) {
   if (muted) return;
   if (cls === "archer") {
     beep(880, 0.09, "triangle", 0.05, 320);
+    return;
+  }
+  if (cls === "mage") {
+    beep(1180, 0.12, "sine", 0.05, 520);
     return;
   }
   const shotUrl = cls === "gunner" ? gunnerShotUrl : swordsmanSlashUrl;
@@ -921,9 +944,9 @@ function castUlt(e: Engine, muted: boolean): boolean {
     if (!muted) beep(520, 0.3, "square", 0.06, 880);
     return true;
   }
-  const baseWidth = e.cls === "swordsman" ? 110 : 94;
+  const baseWidth = e.cls === "swordsman" ? 110 : e.cls === "mage" ? 240 : 94;
   const width = baseWidth * Math.pow(1.35, e.build.ultWidthLv);
-  const baseMul = e.cls === "swordsman" ? 13 : 12;
+  const baseMul = e.cls === "swordsman" ? 13 : e.cls === "mage" ? 6.5 : 12;
   const dmg = currentAttack(e) * baseMul * Math.pow(1.7, e.build.ultDmgLv);
   // Launch the 8-frame sheet animation from the cast position; it
   // charges at the hero's feet, then travels vertically upward. The
@@ -932,7 +955,7 @@ function castUlt(e: Engine, muted: boolean): boolean {
   e.ultAnim = { cls: e.cls, x: e.heroX, width, dmg, start: e.time, hitDone: false };
   e.ultReadyAt = e.time + cls.ult.cooldown * Math.pow(0.8, e.build.ultCdLv);
   addFloater(e, e.heroX, HERO_Y - 120, cls.ult.name, "#fde047", true);
-  if (!muted) beep(e.cls === "swordsman" ? 392 : 330, 0.45, "sawtooth", 0.07, 1046);
+  if (!muted) beep(e.cls === "swordsman" ? 392 : e.cls === "mage" ? 523 : 330, 0.45, "sawtooth", 0.07, 1568);
   return true;
 }
 
@@ -975,6 +998,24 @@ function tryCastSkill3(e: Engine, muted: boolean): boolean {
       if (Math.hypot(pos.x - pt.x, pos.y - pt.y) <= radius + SEG_R) {
         seg.stunUntil = e.time + 2.5 + lv * 0.5;
         damageSegment(e, seg, currentAttack(e) * 1.2 * power, { skill: true });
+      }
+    }
+    return true;
+  }
+  if (e.cls === "mage") {
+    // 冰霜新星: cluster damage + 50% slow for 3s — buys time / blocks
+    // the push while the meteor zone and chain lightning work.
+    const radius = 105 + lv * 16;
+    burst(e, pt.x, pt.y, "#a5f3fc", 36);
+    burst(e, pt.x, pt.y, "#e0f2fe", 18);
+    e.shake = Math.max(e.shake, 0.14);
+    if (!muted) beep(1568, 0.3, "sine", 0.08, 523);
+    for (const seg of [...e.segments]) {
+      if (!seg.alive || seg.s <= 0) continue;
+      const pos = pathPos(seg.s);
+      if (Math.hypot(pos.x - pt.x, pos.y - pt.y) <= radius + SEG_R) {
+        seg.slowUntil = Math.max(seg.slowUntil, e.time + 3 + lv * 0.6);
+        damageSegment(e, seg, currentAttack(e) * 1.5 * power, { skill: true });
       }
     }
     return true;
@@ -1310,6 +1351,43 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
   }
   e.projectiles = e.projectiles.filter((p) => !p.dead);
 
+  // --- mage chain lightning (auto-cast extra skill): strikes the
+  // front segment then jumps to the nearest unhit segment within
+  // 175px, up to 6 segments, damage decaying 15% per jump.
+  if (e.cls === "mage" && e.build.hasSniper && e.time >= e.sniperReadyAt) {
+    const front = e.segments.find((seg) => seg.alive && seg.s > 0 && seg.s < PATH_LEN);
+    if (front) {
+      e.sniperReadyAt = e.time + 9 * Math.pow(0.8, e.build.sniperCdLv);
+      const pts: Array<{ x: number; y: number }> = [{ x: e.heroX, y: HERO_Y - 84 }];
+      const hitIds = new Set<number>();
+      let cur: Segment | null = front;
+      for (let jump = 0; jump < 6 && cur; jump += 1) {
+        const pos = pathPos(cur.s);
+        pts.push({ x: pos.x, y: pos.y });
+        hitIds.add(cur.id);
+        burst(e, pos.x, pos.y, "#c4b5fd", 5);
+        damageSegment(
+          e, cur,
+          atk * 2.6 * Math.pow(1.5, e.build.sniperDmgLv) * Math.pow(0.85, jump),
+          { skill: true },
+        );
+        let next: Segment | null = null;
+        let nd = 175;
+        for (const seg of e.segments) {
+          if (!seg.alive || seg.s <= 0 || seg.s >= PATH_LEN || hitIds.has(seg.id)) continue;
+          const sp = pathPos(seg.s);
+          const d = Math.hypot(sp.x - pos.x, sp.y - pos.y);
+          if (d < nd) { nd = d; next = seg; }
+        }
+        cur = next;
+      }
+      e.chainFx.push({ pts, until: e.time + 0.28 });
+      const fp = pathPos(front.s);
+      addFloater(e, fp.x, fp.y - 52, "閃電鏈", "#c4b5fd", true);
+      if (!muted) beep(2093, 0.14, "square", 0.04, 880);
+    }
+  }
+
   // --- gunner sniper rifle (auto-cast, thin straight line, high
   // damage): the 12-frame rifle animation plays beside the hero and
   // the column damage lands on the peak muzzle-flash frame (Frame 04),
@@ -1406,7 +1484,7 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
       // 5.4/5.76x per segment eating the full zone (1.2–1.28x grenade),
       // and simulated cast totals ~54–57 mul-sum vs grenade ~34
       // (zone centres on the densest spot, grenade targets at random).
-      const mul = zone.slow ? 0.3 : zone.kind === "archer" ? 0.45 : 0.42;
+      const mul = zone.slow ? 0.3 : zone.kind === "archer" || zone.kind === "mage" ? 0.45 : 0.42;
       for (const seg of [...e.segments]) {
         if (!seg.alive || seg.s <= 0) continue;
         const pos = pathPos(seg.s);
@@ -1442,7 +1520,7 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
       if (drop.y >= drop.groundY) {
         drop.y = drop.groundY;
         drop.landedAt = e.time;
-        burst(e, drop.groundX, drop.groundY, zone.kind === "archer" ? "#7dd3fc" : "#a5f3fc", 3);
+        burst(e, drop.groundX, drop.groundY, zone.kind === "mage" ? "#fb923c" : zone.kind === "archer" ? "#7dd3fc" : "#a5f3fc", 3);
       }
     }
     zone.drops = zone.drops.filter((d) => d.landedAt === 0 || e.time < d.landedAt + 0.55);
@@ -1452,6 +1530,7 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
 
   // --- cleanup fx
   e.floaters = e.floaters.filter((f) => e.time < f.until);
+  e.chainFx = e.chainFx.filter((f) => e.time < f.until);
   e.particles = e.particles.filter((p) => e.time < p.until);
   for (const p of e.particles) {
     p.x += p.vx * dt;
@@ -1469,7 +1548,7 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
         if (!seg.alive || seg.s <= 0) continue;
         const pos = pathPos(seg.s);
         if (Math.abs(pos.x - anim.x) <= anim.width / 2 + SEG_R && pos.y < HERO_Y) {
-          burst(e, pos.x, pos.y, anim.cls === "swordsman" ? "#fde68a" : "#6ee7b7", 6);
+          burst(e, pos.x, pos.y, anim.cls === "swordsman" ? "#fde68a" : anim.cls === "mage" ? "#c4b5fd" : "#6ee7b7", 6);
           damageSegment(e, seg, anim.dmg, { skill: true });
         }
       }
@@ -1628,7 +1707,8 @@ function drawGame(ctx: CanvasRenderingContext2D, e: Engine) {
     ctx.beginPath();
     ctx.arc(zone.x, zone.y, zone.radius, 0, Math.PI * 2);
     ctx.stroke();
-    if (skillRainImg.complete && skillRainImg.naturalWidth > 0) {
+    if ((zone.kind === "archer" || zone.kind === "swordsman")
+      && skillRainImg.complete && skillRainImg.naturalWidth > 0) {
       const row = zone.kind === "archer" ? 0 : 1;
       const pulse = 1 + Math.sin(e.time * 5 + zone.start) * 0.02;
       const w = zone.radius * 2.05 * pulse;
@@ -1638,6 +1718,26 @@ function drawGame(ctx: CanvasRenderingContext2D, e: Engine) {
         skillRainImg, 32, row * 60, 116, 60,
         zone.x - w / 2, zone.y + 4 - h / 2, w, h,
       );
+    } else if (zone.kind === "mage") {
+      // Meteor zone ground: scorched magic circle with rotating runes
+      // (placeholder FX until the user's mage skill art arrives).
+      ctx.globalAlpha = 0.5 * alpha;
+      ctx.fillStyle = "rgba(249,115,22,0.16)";
+      ctx.beginPath();
+      ctx.arc(zone.x, zone.y, zone.radius, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = "#fb923c";
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.arc(zone.x, zone.y, zone.radius * 0.82, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.fillStyle = "#fdba74";
+      for (let i = 0; i < 10; i += 1) {
+        const a = e.time * 1.6 + (i / 10) * Math.PI * 2;
+        ctx.beginPath();
+        ctx.arc(zone.x + Math.cos(a) * zone.radius * 0.91, zone.y + Math.sin(a) * zone.radius * 0.91, 3, 0, Math.PI * 2);
+        ctx.fill();
+      }
     }
     ctx.restore();
   }
@@ -2057,6 +2157,73 @@ function drawGame(ctx: CanvasRenderingContext2D, e: Engine) {
     }
   }
 
+  // Mage meteor zone: individual fireball meteors raining diagonally
+  // into the circle, bursting on landing (placeholder FX).
+  for (const zone of e.zones) {
+    if (zone.kind !== "mage") continue;
+    for (const drop of zone.drops) {
+      const landed = drop.landedAt > 0;
+      const fade = landed
+        ? Math.max(0, 1 - Math.max(0, e.time - drop.landedAt - 0.25) / 0.3)
+        : 1;
+      if (fade <= 0) continue;
+      const mx = drop.groundX - (drop.groundY - drop.y) * 0.38;
+      ctx.save();
+      ctx.globalAlpha = fade;
+      if (!landed) {
+        const trail = ctx.createLinearGradient(mx, drop.y, mx - 26, drop.y - 52);
+        trail.addColorStop(0, "rgba(249,115,22,0.75)");
+        trail.addColorStop(1, "rgba(249,115,22,0)");
+        ctx.strokeStyle = trail;
+        ctx.lineWidth = 7 * drop.scale;
+        ctx.lineCap = "round";
+        ctx.beginPath();
+        ctx.moveTo(mx, drop.y);
+        ctx.lineTo(mx - 26, drop.y - 52);
+        ctx.stroke();
+      }
+      const r = (landed ? 13 : 8.5) * drop.scale;
+      const g = ctx.createRadialGradient(mx, drop.y, 1, mx, drop.y, r);
+      g.addColorStop(0, "#fff7ed");
+      g.addColorStop(0.45, "#fb923c");
+      g.addColorStop(1, "rgba(220,38,38,0)");
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.arc(mx, drop.y, r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  // Mage chain lightning: jagged violet arcs hero -> chained segments.
+  for (const fx of e.chainFx) {
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, Math.min(1, (fx.until - e.time) * 4));
+    ctx.lineCap = "round";
+    for (const [width, color] of [[5, "rgba(167,139,250,0.55)"], [2.2, "#ede9fe"]] as Array<[number, string]>) {
+      ctx.strokeStyle = color;
+      ctx.lineWidth = width;
+      ctx.beginPath();
+      for (let i = 0; i < fx.pts.length - 1; i += 1) {
+        const a = fx.pts[i];
+        const b = fx.pts[i + 1];
+        if (!a || !b) continue;
+        ctx.moveTo(a.x, a.y);
+        const segs = 4;
+        for (let k = 1; k < segs; k += 1) {
+          const t = k / segs;
+          ctx.lineTo(
+            a.x + (b.x - a.x) * t + (Math.random() - 0.5) * 16,
+            a.y + (b.y - a.y) * t + (Math.random() - 0.5) * 16,
+          );
+        }
+        ctx.lineTo(b.x, b.y);
+      }
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
   // aim guide
   ctx.save();
   ctx.strokeStyle = "rgba(255,255,255,0.18)";
@@ -2083,6 +2250,20 @@ function drawGame(ctx: CanvasRenderingContext2D, e: Engine) {
       ctx.fill();
       ctx.fillStyle = "rgba(245,158,11,0.5)";
       ctx.fillRect(-1.6, 6, 3.2, 12);
+    } else if (e.cls === "mage") {
+      // Magic orb with a violet trail (placeholder FX).
+      const g = ctx.createRadialGradient(0, 0, 1, 0, 0, 10);
+      g.addColorStop(0, "#ffffff");
+      g.addColorStop(0.4, "#c4b5fd");
+      g.addColorStop(1, "rgba(124,58,237,0)");
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.arc(0, 0, 10, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = "rgba(167,139,250,0.5)";
+      ctx.beginPath();
+      ctx.ellipse(0, 13, 3.4, 11, 0, 0, Math.PI * 2);
+      ctx.fill();
     } else if (e.build.swordLv >= 1) {
       // Sword-qi crescent from the first enhancement, widening each
       // level: ~88px / ~112px / ~140px across, spanning three segments.
@@ -2137,7 +2318,47 @@ function drawGame(ctx: CanvasRenderingContext2D, e: Engine) {
   // (198px wide) at base width so it stays crisp; width upgrades widen
   // it along with the damage column. From the pierce frame on, a faint
   // column trail under the sprite shows the damage lane it just tore.
-  if (e.ultAnim && ultFramesImg.complete && ultFramesImg.naturalWidth > 0) {
+  if (e.ultAnim && e.ultAnim.cls === "mage") {
+    // 星辰墜落 (placeholder FX): stars streak down across the wide
+    // column and burst when the damage lands on the pierce frame.
+    const anim = e.ultAnim;
+    const age = e.time - anim.start;
+    const hitAt = ULT_PIERCE_FRAME * ULT_FRAME_T;
+    ctx.save();
+    const lane = ctx.createLinearGradient(anim.x - anim.width / 2, 0, anim.x + anim.width / 2, 0);
+    lane.addColorStop(0, "rgba(167,139,250,0)");
+    lane.addColorStop(0.5, "rgba(167,139,250,0.22)");
+    lane.addColorStop(1, "rgba(167,139,250,0)");
+    ctx.fillStyle = lane;
+    ctx.fillRect(anim.x - anim.width / 2, 0, anim.width, HERO_Y - 30);
+    for (let i = 0; i < 18; i += 1) {
+      const frac = ((Math.sin(i * 127.1 + anim.start * 13.7) * 43758.5453) % 1 + 1) % 1;
+      const delay = (i % 6) * 0.055;
+      const t = Math.min(1, Math.max(0, (age - delay) / hitAt));
+      if (t <= 0) continue;
+      const sx = anim.x + (frac - 0.5) * anim.width * 0.94 + t * 34;
+      const sy = -24 + t * (HERO_Y - 60);
+      const fade = age > hitAt ? Math.max(0, 1 - (age - hitAt) / 0.3) : 1;
+      ctx.globalAlpha = fade;
+      ctx.strokeStyle = "rgba(196,181,253,0.8)";
+      ctx.lineWidth = 3;
+      ctx.lineCap = "round";
+      ctx.beginPath();
+      ctx.moveTo(sx, sy);
+      ctx.lineTo(sx - 13, sy - 44);
+      ctx.stroke();
+      const g = ctx.createRadialGradient(sx, sy, 1, sx, sy, 13);
+      g.addColorStop(0, "#ffffff");
+      g.addColorStop(0.45, "#c4b5fd");
+      g.addColorStop(1, "rgba(124,58,237,0)");
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.arc(sx, sy, 13, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+  if (e.ultAnim && e.ultAnim.cls !== "mage" && ultFramesImg.complete && ultFramesImg.naturalWidth > 0) {
     const anim = e.ultAnim;
     const age = e.time - anim.start;
     const frame = Math.min(7, Math.max(0, Math.floor(age / ULT_FRAME_T)));
@@ -2327,8 +2548,8 @@ interface HudState {
 }
 
 export function App() {
-  // Re-render when a class-sheet chunk arrives (menu portraits).
-  useSyncExternalStore(subscribeSheetUrls, () => sheetUrlsVersion);
+  // Re-render when a portrait chunk arrives (class-select art).
+  useSyncExternalStore(subscribePortraits, () => portraitVersion);
   const [save, setSave] = useState<SaveData>(() => loadLocalSave());
   const [screen, setScreen] = useState<Screen>("home");
   const [chapter, setChapter] = useState(1);
@@ -2358,6 +2579,7 @@ export function App() {
       return next;
     });
   }, []);
+
 
   const cls = CLASSES[save.selectedClass];
   const maxChapter = save.clearedChapter + 1;
@@ -2616,7 +2838,7 @@ export function App() {
               <span>・{cls.skill2.name} {hud.skill2Cd > 0 ? `${hud.skill2Cd.toFixed(0)}s` : "就緒"}</span>
             )}
             {hud?.hasSniper && (
-              <span>・狙擊槍 {hud.sniperCd > 0 ? `${hud.sniperCd.toFixed(0)}s` : "就緒"}</span>
+              <span>・{cls.extraSkill?.name ?? "狙擊槍"} {hud.sniperCd > 0 ? `${hud.sniperCd.toFixed(0)}s` : "就緒"}</span>
             )}
             {(hud?.robotsLeft ?? 0) > 0 && <span>・飛行機器人 {hud?.robotsLeft.toFixed(0)}s</span>}
             {cls.evolves && (
@@ -2774,6 +2996,8 @@ export function App() {
                   {e.build.hasSkill2 ? `${cls.skill2.name} 已取得（傷害 Lv.${e.build.skill2DmgLv}）` : `${cls.skill2.name} 未取得`}
                   <br />
                   {e.build.hasUlt ? `${cls.ult.name} 已取得（傷害 Lv.${e.build.ultDmgLv}）` : `${cls.ult.name} 未取得`}
+                  <br />
+                  {e.build.hasSkill3 ? `${cls.skill3.name} 已取得（強化 Lv.${e.build.skill3Lv}）` : `${cls.skill3.name} 未取得`}
                   {cls.extraSkill && (
                     <>
                       <br />
@@ -2865,10 +3089,9 @@ export function App() {
       </div>
 
       <h1 className="mt-4 text-lg font-black">選職業</h1>
-      <div className="mt-2 grid grid-cols-3 gap-2">
+      <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-4">
         {(Object.keys(CLASSES) as ClassId[]).map((id) => {
           const info = CLASSES[id];
-          const sheet = SHEETS[id];
           const selected = save.selectedClass === id;
           return (
             <button
@@ -2885,14 +3108,11 @@ export function App() {
               }`}
               style={selected ? { borderColor: info.color } : undefined}
             >
-              <span
-                aria-hidden
-                className="mx-auto block h-24 w-full bg-no-repeat"
-                style={{
-                  backgroundImage: sheetUrls[id] ? `url(${sheetUrls[id]})` : undefined,
-                  backgroundSize: `${sheet.frames * 100}% 100%`,
-                  backgroundPosition: "0% 0%",
-                }}
+              <img
+                src={PORTRAITS[id]}
+                alt={`${info.name}正面圖`}
+                className="mx-auto block h-40 w-full object-contain sm:h-36"
+                draggable={false}
               />
               <span className="mt-1 block font-black" style={{ color: info.color }}>{info.name}</span>
               <span className="block text-xs text-[var(--dim)]">
@@ -2924,7 +3144,7 @@ export function App() {
           </p>
         )}
         <p className="text-[var(--dim)]">
-          除基本攻擊外技能都有冷卻、不能連放，全部手動按鈕釋放（狙擊槍自動）；龍血是指數曲線（前期低清得爽、後段跳倍數到數千），普攻後段只剩鋪墊，要靠技能重複疊層（傷害／範圍／冷卻可疊 5 層）與集結質變：集結 3 層技能傷害提升、6 層技能命中減速、9 層技能擊殺返還冷卻、12 層開技能觸發 5 秒集結爆發。留技能等護盾祭司／寶箱龍／惡魔炮擊階段一起開，爆發窗打穿。
+          除基本攻擊外技能都有冷卻、不能連放，全部手動按鈕釋放（狙擊槍／閃電鏈自動）；龍血是指數曲線（前期低清得爽、後段跳倍數到數千），普攻後段只剩鋪墊，要靠技能重複疊層（傷害／範圍／冷卻可疊 5 層）與集結質變：集結 3 層技能傷害提升、6 層技能命中減速、9 層技能擊殺返還冷卻、12 層開技能觸發 5 秒集結爆發。留技能等護盾祭司／寶箱龍／惡魔炮擊階段一起開，爆發窗打穿。
         </p>
       </div>
 
@@ -3041,10 +3261,11 @@ export function App() {
             </ul>
           </section>
           <section>
-            <h3 className="font-black text-[var(--text)]">三職業技能</h3>
+            <h3 className="font-black text-[var(--text)]">四職業技能</h3>
             <ul className="list-disc pl-5">
               <li><b>弓箭手</b>：箭雨（冷卻 12 秒，手動，怪物密集區持續降箭）；獵手標記（冷卻 16 秒，手動，標記前 5 段受傷 +50%、死亡爆炸）；大招暴風箭（冷卻 26 秒，腳下聚風、暴風向上貫穿正前方一整條大範圍，點按鈕釋放）。</li>
               <li><b>槍手</b>：基礎單一手槍；手榴彈（冷卻 10 秒，手動，扔向怪物最密集處，單發範圍高傷害）；閃光彈（冷卻 18 秒，手動，範圍暈眩停住 2.5 秒）；狙擊槍（冷卻 9 秒，自動，單一直線高傷害但很細）；大招飛行機器人（冷卻 34 秒，召喚兩台持續機槍掃射約 12 秒）。</li>
+              <li><b>女法師</b>：普攻魔法彈；隕石術（冷卻 12 秒，手動，怪物密集區持續降下火球隕石）；冰霜新星（冷卻 16 秒，手動，範圍傷害＋減速 50% 持續 3 秒阻擋推進）；閃電鏈（冷卻 9 秒，自動，連鎖跳向附近 6 段、傷害逐跳衰減）；大招星辰墜落（冷卻 30 秒，轟擊正前方一整條寬幅範圍）。</li>
               <li><b>修仙劍客</b>：基礎飛劍，抽到「飛劍強化」一次就變寬幅劍氣、每發橫掃 3 段（主目標全傷、另外兩段 15%→22%→30%），強化越多次橫幅越寬、第三次進化大劍氣，多重一樣分裂成多道劍氣（後期彈跳上限 3 次衰減／加傷害保留，唯一基礎進化）；萬劍訣（冷卻 12 秒，手動，持續降下大量飛劍）；劍陣（冷卻 17 秒，手動，持續傷害＋陣內減速 50%）；大招天劍（冷卻 26 秒，腳下起劍陣、天劍向上貫穿整條直線高傷害）。</li>
             </ul>
           </section>

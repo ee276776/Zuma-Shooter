@@ -1,7 +1,7 @@
 // 祖瑪職業版 core definitions: classes, base talent, battle talents.
 // Pure data/logic (no DOM) so the talent pool gating can be tested directly.
 
-export type ClassId = "archer" | "gunner" | "swordsman";
+export type ClassId = "archer" | "gunner" | "swordsman" | "mage";
 
 export interface ClassInfo {
   id: ClassId;
@@ -20,7 +20,7 @@ export interface ClassInfo {
   ult: { name: string; desc: string; cooldown: number };
   /** New manual skill (talent-acquired): mark / flashbang / sword array. */
   skill3: { name: string; desc: string; cooldown: number };
-  /** Optional third obtainable skill (gunner sniper rifle). */
+  /** Optional auto-cast extra skill (gunner sniper rifle / mage chain lightning). */
   extraSkill?: { name: string; desc: string; cooldown: number };
   /** Swordsman-only: basic projectile evolves after 3 enhancements. */
   evolves?: boolean;
@@ -109,6 +109,37 @@ export const CLASSES: Record<ClassId, ClassInfo> = {
       name: "天劍",
       desc: "手動釋放：腳下起劍陣，天劍向上貫穿較粗的單一直線，高傷害（類似暴風箭）",
       cooldown: 26,
+    },
+  },
+  mage: {
+    id: "mage",
+    name: "女法師",
+    projectile: "魔法彈",
+    desc: "普攻魔法彈，射速中等、彈體較大。隕石術持續範圍＋閃電鏈連鎖清群，冰霜新星減速阻擋，大招星辰墜落寬幅轟擊；技能齊全，後段靠技能疊層集結打穿。",
+    attack: 11,
+    fireRate: 3.6,
+    projectileSpeed: 540,
+    projectileRadius: 8,
+    color: "#a78bfa",
+    skill2: {
+      name: "隕石術",
+      desc: "手動釋放：在怪物最密集的區域降下火球隕石，持續數秒範圍傷害",
+      cooldown: 12,
+    },
+    extraSkill: {
+      name: "閃電鏈",
+      desc: "自動釋放閃電鏈，連鎖跳向附近 6 段，傷害逐跳衰減",
+      cooldown: 9,
+    },
+    skill3: {
+      name: "冰霜新星",
+      desc: "手動釋放：在怪物最密集處爆發冰霜新星，範圍傷害並使龍段減速 50% 持續 3 秒",
+      cooldown: 16,
+    },
+    ult: {
+      name: "星辰墜落",
+      desc: "手動釋放：召喚星辰墜落，轟擊正前方一整條寬幅範圍，巨額傷害",
+      cooldown: 30,
     },
   },
 };
@@ -453,8 +484,8 @@ export function availableTalents(
     if (!build.hasSniper) {
       push("sniper", `取得技能：${cls.extraSkill.name}`, cls.extraSkill.desc, "技能", true);
     } else {
-      push("sniperdmg", `${cls.extraSkill.name}・傷害`, "狙擊槍傷害 +50%", "技能加強");
-      push("snipercd", `${cls.extraSkill.name}・冷卻`, "狙擊槍冷卻 -20%", "技能加強");
+      push("sniperdmg", `${cls.extraSkill.name}・傷害`, `${cls.extraSkill.name}傷害 +50%`, "技能加強");
+      push("snipercd", `${cls.extraSkill.name}・冷卻`, `${cls.extraSkill.name}冷卻 -20%`, "技能加強");
     }
   }
   if (!build.hasSkill3) {
