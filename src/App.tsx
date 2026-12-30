@@ -570,6 +570,8 @@ interface Engine {
    *  diagonally, bouncing off walls irregularly; it dissipates on the
    *  third wall contact. Never orbits the hero. */
   swordArray: { x: number; y: number; vx: number; vy: number; angle: number; wallHits: number } | null;
+  /** Per-(sword, segment) next-hit time, key = swordIndex*1e6 + seg.id:
+   *  each sword that touches a segment damages it separately. */
   swordArrayHitAt: Map<number, number>;
   /** Volley counter for per-class qualitative talents. */
   volleyCount: number;
@@ -640,12 +642,17 @@ function createEngine(
     let kind: SegKind = "normal";
     if (t > 0.62 && i % 37 === 20) kind = "demon";
     else if (t > 0.32 && i % 19 === 9) kind = "steel";
-    // Rare demon stage: every non-steel segment is a demon.
-    if (demonStage && kind !== "steel") kind = "demon";
+    // Demon special stage (opt-in only, never in formal chapters):
+    // about 1 in 4 segments is a demon, evenly spread so fireball
+    // pressure is constant but normal segments still clear fast.
+    // (All-demon at 2.2x HP was simply unbeatable in this version.)
+    if (demonStage && kind !== "steel" && i % 4 === 2) kind = "demon";
     kinds.push(kind);
     let hp = segmentHp(chapter, i, total);
     if (kind === "steel") hp = Math.round(hp * 0.55);
-    if (kind === "demon") hp = Math.round(hp * 2.2); // curve is much thicker now; 3.1x would be a wall
+    // Special-stage demons are only 1.5x HP (formal-chapter demons
+    // stay 2.2x): total chain HP ~+12% over the same chapter.
+    if (kind === "demon") hp = Math.round(hp * (demonStage ? 1.5 : 2.2));
     baseHps.push(hp);
   }
   const factors: number[] = [];
@@ -711,7 +718,7 @@ function createEngine(
     segments.push({
       id: i, index: i, dragon: dragonOf[i] ?? 0, color: colorOf[i] ?? 0,
       s: sCursor, hp, maxHp: hp, kind, bonus,
-      alive: true, slowUntil: 0, flash: 0, demonTimer: 3 + (i % 5),
+      alive: true, slowUntil: 0, flash: 0, demonTimer: demonStage ? 4 + (i % 9) * 0.8 : 3 + (i % 5),
       shield: 0, markedUntil: 0, stunUntil: 0, chestUntil: 0, curseUntil: 0,
     });
   }
@@ -1001,7 +1008,12 @@ function triggerPhase(e: Engine, idx: number) {
 
 function damageSegment(
   e: Engine, seg: Segment, rawDmg: number,
-  opts: { skill?: boolean; noChain?: boolean; source?: DamageSource } = {},
+  opts: {
+    skill?: boolean; noChain?: boolean; source?: DamageSource;
+    /** Floater anchor override (sword-array hits float at the sword
+     *  that landed them, so simultaneous per-sword hits stay readable). */
+    hitPos?: { x: number; y: number };
+  } = {},
 ) {
   if (!seg.alive) return;
   const source = opts.source ?? "basic";
@@ -1058,7 +1070,9 @@ function damageSegment(
   seg.hp -= dmg;
   seg.flash = e.time + 0.09;
   addFloater(
-    e, pos.x + (Math.random() * 16 - 8), pos.y - 18,
+    e,
+    (opts.hitPos?.x ?? pos.x) + (Math.random() * 16 - 8),
+    (opts.hitPos?.y ?? pos.y) - 18,
     crit ? `${fmtNum(dmg)}!` : fmtNum(dmg),
     crit ? "#fde047" : seg.kind === "steel" && !opts.skill ? "#cbd5e1" : "#ffffff",
     crit,
@@ -1451,7 +1465,7 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
     * (e.pet?.id === "gargoyle" ? 1 - petPower("gargoyle", e.pet.lv).slowPct / 100 : 1)
     * (e.phaseName === "疾風龍群" ? 1.28 : 1)
     * (e.time < e.curseHasteUntil ? 1.25 : 1)
-    * (e.demonStage ? 1.08 : 1);
+    * (e.demonStage ? 1.03 : 1);
   // Retreat floor latch: retreat stops at head s=580 so a dragon
   // always threatens past the first turn — but toggling retreat at
   // that exact point pinned the head there whenever middle kills
@@ -1512,7 +1526,7 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
     if (seg.kind !== "demon" || seg.s <= 0 || seg.s >= PATH_LEN) continue;
     seg.demonTimer -= dt;
     if (seg.demonTimer <= 0) {
-      seg.demonTimer = (e.phaseName === "惡魔炮擊" ? 2.6 : 4.2) + Math.random() * 1.8;
+      seg.demonTimer = (e.phaseName === "惡魔炮擊" ? 2.6 : e.demonStage ? 5.2 : 4.2) + Math.random() * 1.8;
       const pos = pathPos(seg.s);
       if (pos.y < HERO_Y - 110) {
         e.fireballs.push({ x: pos.x, y: pos.y + 16, state: "warn", at: e.time + 0.75 });
@@ -2056,18 +2070,25 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
         addFloater(e, arr.x, arr.y - radius - 14, `劍陣反彈 ${arr.wallHits}/3`, "#7dd3fc");
         if (!muted) beep(1320, 0.12, "triangle", 0.05, 1760);
       }
+      // Every sword slashes on its own: the hit cooldown is per
+      // (sword, segment), so a segment touched by three swords takes
+      // three hits with three floaters — never one shared array hit.
+      // Per-sword damage raised 0.9 -> 1.35x atk (it felt weak).
       for (let i = 0; i < count; i += 1) {
         const a = arr.angle + (i / count) * Math.PI * 2;
         const sx = arr.x + Math.cos(a) * radius;
         const sy = arr.y + Math.sin(a) * radius * 0.82;
         for (const seg of [...e.segments]) {
           if (!seg.alive || seg.s <= 0 || seg.s >= PATH_LEN) continue;
-          if (e.time < (e.swordArrayHitAt.get(seg.id) ?? 0)) continue;
+          const hitKey = i * 1000000 + seg.id;
+          if (e.time < (e.swordArrayHitAt.get(hitKey) ?? 0)) continue;
           const pos = pathPos(seg.s);
-          if (Math.hypot(pos.x - sx, pos.y - sy) <= 34) {
-            e.swordArrayHitAt.set(seg.id, e.time + 0.5);
-            burst(e, pos.x, pos.y, "#7dd3fc", 7);
-            damageSegment(e, seg, atk * 0.9 * power, { skill: true, source: "skill3" });
+          if (Math.hypot(pos.x - sx, pos.y - sy) <= 38) {
+            e.swordArrayHitAt.set(hitKey, e.time + 0.4);
+            burst(e, sx, sy, "#7dd3fc", 7);
+            damageSegment(e, seg, atk * 1.35 * power, {
+              skill: true, source: "skill3", hitPos: { x: sx, y: sy },
+            });
           }
         }
       }
@@ -2295,20 +2316,28 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
     p.y += p.vy * dt;
     p.vy += 260 * dt;
   }
-  // --- ultimate animation: column damage lands on the pierce frame
+  // --- ultimate animation: column damage lands on the pierce frame.
+  // 天劍 / 暴風箭 pierce the FULL height of the screen and out the
+  // top: every segment in the lane is hit, however many dragons are
+  // stacked in between — no first-dragon stop, no hit cap. Targets
+  // are collected first so kills/splits during the volley cannot
+  // shrink the set. (星辰墜落 shares the same full-height column.)
   if (e.ultAnim) {
     const anim = e.ultAnim;
     if (!anim.hitDone && e.time >= anim.start + ULT_PIERCE_FRAME * ULT_FRAME_T) {
       anim.hitDone = true;
       e.shake = Math.max(e.shake, 0.28);
       if (!muted) beep(120, 0.4, "sawtooth", 0.1, 40);
-      for (const seg of [...e.segments]) {
-        if (!seg.alive || seg.s <= 0) continue;
+      const targets = e.segments.filter((seg) => {
+        if (!seg.alive || seg.s <= 0) return false;
         const pos = pathPos(seg.s);
-        if (Math.abs(pos.x - anim.x) <= anim.width / 2 + SEG_R && pos.y < HERO_Y) {
-          burst(e, pos.x, pos.y, anim.cls === "swordsman" ? "#fde68a" : anim.cls === "mage" ? "#c4b5fd" : "#6ee7b7", 6);
-          damageSegment(e, seg, anim.dmg, { skill: true, source: "ult" });
-        }
+        return Math.abs(pos.x - anim.x) <= anim.width / 2 + SEG_R && pos.y <= HERO_Y;
+      });
+      for (const seg of targets) {
+        if (!seg.alive) continue;
+        const pos = pathPos(seg.s);
+        burst(e, pos.x, pos.y, anim.cls === "swordsman" ? "#fde68a" : anim.cls === "mage" ? "#c4b5fd" : "#6ee7b7", 6);
+        damageSegment(e, seg, anim.dmg, { skill: true, source: "ult" });
       }
     }
     if (e.time >= anim.start + 8 * ULT_FRAME_T + 0.05) e.ultAnim = null;
@@ -3106,11 +3135,12 @@ function drawGame(ctx: CanvasRenderingContext2D, e: Engine) {
   }
 
   // Ultimate animation （暴風箭 / 天劍）: the user's 8 frames in sheet
-  // order, charging at the hero's feet then travelling vertically
-  // upward through the column. Drawn near the sheet's native cell size
-  // (198px wide) at base width so it stays crisp; width upgrades widen
-  // it along with the damage column. From the pierce frame on, a faint
-  // column trail under the sprite shows the damage lane it just tore.
+  // order, charging at the hero's feet then piercing vertically up
+  // and out through the top of the screen. Drawn near the sheet's
+  // native cell size (198px wide) at base width so it stays crisp;
+  // width upgrades widen it along with the damage column. From the
+  // pierce frame on, a faint full-height column trail (top edge to
+  // hero) shows the lane it tore through every dragon in between.
   if (e.ultAnim && e.ultAnim.cls === "mage") {
     // 星辰墜落 (placeholder FX): stars streak down across the wide
     // column and burst when the damage lands on the pierce frame.
@@ -3156,11 +3186,16 @@ function drawGame(ctx: CanvasRenderingContext2D, e: Engine) {
     const age = e.time - anim.start;
     const frame = Math.min(7, Math.max(0, Math.floor(age / ULT_FRAME_T)));
     const p = Math.min(1, age / (8 * ULT_FRAME_T));
-    // Charge in place for the first quarter, then accelerate upward.
-    const rise = p < 0.25 ? p * 0.06 : 0.015 + Math.pow((p - 0.25) / 0.75, 1.55) * 0.985;
-    const cy = HERO_Y - 62 - rise * (HERO_Y - 175);
     const dispW = Math.min(340, Math.max(150, anim.width * (anim.cls === "swordsman" ? 1.7 : 1.9)));
     const dispH = (dispW * ULT_CELL_H) / ULT_CELL_W;
+    // Charge in place for the first quarter, then pierce straight up
+    // and OUT through the top of the screen (end centre above y=0),
+    // matching the full-height damage lane — it never stops at the
+    // first dragon or fades mid-field.
+    const rise = p < 0.25 ? p * 0.06 : 0.015 + Math.pow((p - 0.25) / 0.75, 0.85) * 0.985;
+    const startY = HERO_Y - 62;
+    const endY = -dispH * 0.6;
+    const cy = startY - rise * (startY - endY);
     ctx.save();
     if (frame >= ULT_PIERCE_FRAME) {
       const trail = ctx.createLinearGradient(anim.x - anim.width / 2, 0, anim.x + anim.width / 2, 0);
@@ -3170,7 +3205,8 @@ function drawGame(ctx: CanvasRenderingContext2D, e: Engine) {
       trail.addColorStop(1, `rgba(${lane},0)`);
       ctx.globalAlpha = frame === 7 ? 0.45 : 1;
       ctx.fillStyle = trail;
-      ctx.fillRect(anim.x - anim.width / 2, cy, anim.width, HERO_Y - 40 - cy);
+      // Lane trail spans the whole pierced column: top edge to hero.
+      ctx.fillRect(anim.x - anim.width / 2, 0, anim.width, HERO_Y - 40);
     }
     ctx.globalAlpha = frame === 7 ? Math.max(0, 1 - (age - 7 * ULT_FRAME_T) / (ULT_FRAME_T + 0.05)) : 1;
     ctx.drawImage(
@@ -3820,6 +3856,7 @@ export function App() {
   const [confirmReset, setConfirmReset] = useState(false);
   const [homeTab, setHomeTab] = useState<"main" | "pets">("main");
   const [warning, setWarning] = useState(false);
+  const [demonSpecial, setDemonSpecial] = useState(false);
   const engineRef = useRef<Engine | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const saveRef = useRef(save);
@@ -3843,30 +3880,25 @@ export function App() {
   const cls = CLASSES[save.selectedClass];
   const maxChapter = save.clearedChapter + 1;
 
-  const startBattle = useCallback((ch: number) => {
-    const s = saveRef.current;
-    // Rare demon stage: chapter after every 3 chapters (4/7/10…), 50%
-    // roll stored per chapter so failing does not re-roll it.
-    let demonStage = false;
-    if (ch >= 4 && (ch - 1) % 3 === 0) {
-      try {
-        const key = "zu-ma-zhi-ye-ban-demon-rolls-v1";
-        const rolls = JSON.parse(window.localStorage.getItem(key) ?? "{}") as Record<string, boolean>;
-        if (rolls[String(ch)] === undefined) {
-          rolls[String(ch)] = Math.random() < 0.5;
-          window.localStorage.setItem(key, JSON.stringify(rolls));
-        }
-        demonStage = rolls[String(ch)] === true;
-      } catch {
-        demonStage = false;
-      }
+  // Demon stage is no longer rolled into formal chapters; clear any
+  // old per-chapter rolls so they can never resurface.
+  useEffect(() => {
+    try {
+      window.localStorage.removeItem("zu-ma-zhi-ye-ban-demon-rolls-v1");
+    } catch {
+      // localStorage may be unavailable; nothing to clear then.
     }
+  }, []);
+
+  const startBattle = useCallback((ch: number, demonStage = false) => {
+    const s = saveRef.current;
     const petLv = s.equippedPet ? (s.pets[s.equippedPet] ?? 0) : 0;
     engineRef.current = createEngine(
       s.selectedClass, ch, s.baseAttackLv, demonStage,
       s.equippedPet && petLv > 0 ? { id: s.equippedPet, lv: petLv } : null,
     );
     setWarning(demonStage);
+    setDemonSpecial(demonStage);
     resultHandledRef.current = false;
     setChapter(ch);
     setCards(null);
@@ -3943,14 +3975,16 @@ export function App() {
       if (e.over && !resultHandledRef.current) {
         resultHandledRef.current = true;
         const info = chapterInfo(e.chapter);
-        const firstClear = e.over === "win" && e.chapter > saveRef.current.clearedChapter;
+        // Demon special stage never touches formal progress: no
+        // first-clear, no chapter advance, win pays replay stars x2.
+        const firstClear = !e.demonStage && e.over === "win" && e.chapter > saveRef.current.clearedChapter;
         const baseStars = (e.over === "win"
           ? firstClear ? info.firstClearStars : info.replayStars
           : Math.min(6, Math.floor(e.kills / 50))) + e.bonusStars;
         const starPet = e.pet?.id === "owl" || e.pet?.id === "guineaPig" ? e.pet : null;
         const petStarMul = starPet
           ? 1 + petPower(starPet.id, starPet.lv).starPct / 100 : 1;
-        const stars = Math.round(baseStars * (e.demonStage ? 1.5 : 1) * petStarMul);
+        const stars = Math.round(baseStars * (e.demonStage ? 2 : 1) * petStarMul);
         const damage = damageRows(e);
         setResult({
           win: e.over === "win", stars, kills: e.kills, time: e.time,
@@ -3962,7 +3996,7 @@ export function App() {
         });
         updateSave({
           stars: saveRef.current.stars + stars,
-          clearedChapter: e.over === "win"
+          clearedChapter: e.over === "win" && !e.demonStage
             ? Math.max(saveRef.current.clearedChapter, e.chapter)
             : saveRef.current.clearedChapter,
         });
@@ -4060,7 +4094,7 @@ export function App() {
     return (
       <div className="mx-auto flex h-dvh w-full max-w-[480px] flex-col overflow-hidden bg-[var(--bg)]">
         <div className="flex items-center gap-2 px-3 pt-safe text-sm">
-          <span className="font-bold">第 {chapter} 章</span>
+          <span className="whitespace-nowrap font-bold">{demonSpecial ? "😈 惡魔特殊關" : `第 ${chapter} 章`}</span>
           <span className="text-[var(--dim)]">
             擊殺 {hud?.kills ?? 0}/{hud?.total ?? "…"}
           </span>
@@ -4130,7 +4164,7 @@ export function App() {
 
         <div className="px-3 pt-0.5 text-xs">
           <span className="font-black text-amber-300">
-            {hud?.demonStage ? "😈 惡魔關卡・" : ""}階段・{hud?.phaseName || "準備中"}
+            {hud?.demonStage ? "😈 惡魔特殊關・" : ""}階段・{hud?.phaseName || "準備中"}
           </span>
           <span className="text-[var(--dim)]"> {hud?.phaseDesc}</span>
           {(hud?.combo ?? 0) >= 5 && <span className="font-black text-orange-400"> ・{hud?.combo} 連殺</span>}
@@ -4212,14 +4246,14 @@ export function App() {
         {warning && (
           <button
             type="button"
-            aria-label="惡魔關卡警告，點任意處開始"
+            aria-label="惡魔特殊關警告，點任意處開始"
             onClick={() => setWarning(false)}
             className="fixed inset-0 z-30 flex flex-col items-center justify-center bg-red-950/85 p-6 text-center"
           >
             <span className="animate-pulse text-5xl font-black tracking-widest text-red-500">WARNING</span>
-            <span className="mt-3 text-2xl font-black text-red-200">惡魔關卡出現！！</span>
+            <span className="mt-3 text-2xl font-black text-red-200">惡魔特殊關！！</span>
             <span className="mt-2 text-sm text-red-300">
-              全龍惡魔化（鋼鐵除外）・地獄背景・獎勵 x1.5・失敗不重骰
+              約四分之一龍段惡魔化・血量較厚・地獄背景・獎勵 x2・失敗不影響正式進度
             </span>
             <span className="mt-6 rounded-xl bg-red-600 px-5 py-2.5 font-black text-white">點任意處開打</span>
           </button>
@@ -4302,8 +4336,8 @@ export function App() {
                 <button type="button" className="rounded-xl bg-amber-500 py-2.5 font-black text-black" onClick={() => setPaused(false)}>
                   繼續戰鬥
                 </button>
-                <button type="button" className="rounded-xl bg-black/30 py-2.5 font-bold" onClick={() => startBattle(chapter)}>
-                  重新開始本章
+                <button type="button" className="rounded-xl bg-black/30 py-2.5 font-bold" onClick={() => startBattle(chapter, demonSpecial)}>
+                  {demonSpecial ? "重新開始惡魔特殊關" : "重新開始本章"}
                 </button>
                 <button
                   type="button"
@@ -4327,8 +4361,8 @@ export function App() {
                 {result.win ? "勝利！" : "防線被突破"}
               </h2>
               <p className="mt-2 text-sm text-[var(--dim)]">
-                第 {chapter} 章・擊殺 {result.kills}・用時 {Math.floor(result.time / 60)} 分 {Math.floor(result.time % 60)} 秒
-                {result.firstClear ? "・首次通關" : ""}{result.demonStage ? "・惡魔關卡獎勵 x1.5" : ""}{result.petStarText ? `・${result.petStarText}` : ""}・最高 {result.bestCombo} 連殺
+                {result.demonStage ? `😈 惡魔特殊關（第 ${chapter} 章強度）` : `第 ${chapter} 章`}・擊殺 {result.kills}・用時 {Math.floor(result.time / 60)} 分 {Math.floor(result.time % 60)} 秒
+                {result.firstClear ? "・首次通關" : ""}{result.demonStage ? "・惡魔特殊關獎勵 x2・正式進度不變" : ""}{result.petStarText ? `・${result.petStarText}` : ""}・最高 {result.bestCombo} 連殺
               </p>
               <p className="mt-2 text-lg font-black text-amber-300">★ +{result.stars}</p>
               <div className="mt-3 text-left" aria-label="招式累計傷害表">
@@ -4370,13 +4404,13 @@ export function App() {
                 </p>
               </div>
               <div className="mt-5 grid gap-2">
-                {result.win && (
+                {result.win && !result.demonStage && (
                   <button type="button" className="rounded-xl bg-amber-500 py-3 font-black text-black" onClick={() => startBattle(chapter + 1)}>
                     下一章（第 {chapter + 1} 章）
                   </button>
                 )}
-                <button type="button" className="rounded-xl bg-black/30 py-3 font-bold" onClick={() => startBattle(chapter)}>
-                  再打一次本章
+                <button type="button" className="rounded-xl bg-black/30 py-3 font-bold" onClick={() => startBattle(chapter, result.demonStage)}>
+                  {result.demonStage ? "再挑戰一次惡魔特殊關" : "再打一次本章"}
                 </button>
                 <button
                   type="button"
@@ -4456,6 +4490,27 @@ export function App() {
           );
         })}
       </div>
+
+      <button
+        type="button"
+        disabled={save.clearedChapter < 1}
+        aria-label={save.clearedChapter < 1
+          ? "惡魔特殊關未解鎖，通關第 1 章後開放"
+          : `挑戰惡魔特殊關，第 ${save.clearedChapter} 章強度，獎勵星星 x2，失敗不影響正式進度`}
+        onClick={() => startBattle(Math.max(1, save.clearedChapter), true)}
+        className={`mt-3 w-full rounded-2xl border-2 border-red-900 py-3 text-left font-black ${
+          save.clearedChapter < 1 ? "bg-black/30 text-[var(--dim)] opacity-50" : "bg-red-950 text-red-200"
+        }`}
+      >
+        <span className="px-4">
+          😈 惡魔特殊關{save.clearedChapter < 1 ? "（通關第 1 章後解鎖）" : ""}
+          <span className="block text-xs font-bold opacity-80">
+            {save.clearedChapter < 1
+              ? "額外挑戰關，不會出現在正式章節"
+              : `以第 ${save.clearedChapter} 章強度挑戰・約四分之一龍段惡魔化・獎勵星星 x2・失敗不影響正式進度`}
+          </span>
+        </span>
+      </button>
 
       <h2 className="mt-5 text-lg font-black">選職業</h2>
       <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-4">
@@ -4821,22 +4876,22 @@ export function App() {
           <section>
             <h3 className="font-black text-[var(--text)]">四職業技能</h3>
             <ul className="list-disc pl-5">
-              <li><b>弓箭手</b>：箭雨（冷卻 12 秒，手動，怪物密集區持續降箭）；獵手標記（冷卻 16 秒，手動，標記前 6 段受傷 +50%、死亡爆炸）；大招暴風箭（冷卻 26 秒，腳下聚風、暴風向上貫穿正前方一整條大範圍，點按鈕釋放）。</li>
+              <li><b>弓箭手</b>：箭雨（冷卻 12 秒，手動，怪物密集區持續降箭）；獵手標記（冷卻 16 秒，手動，標記前 6 段受傷 +50%、死亡爆炸）；大招暴風箭（冷卻 26 秒，腳下聚風、暴風向上全貫穿到畫面外，不論中間有幾條龍，整條直線上的龍段全部命中，點按鈕釋放）。</li>
               <li><b>槍手</b>：基礎單一手槍；手榴彈（冷卻 10 秒，手動，扔向怪物最密集處，單發範圍高傷害）；閃光彈（冷卻 18 秒，手動，範圍暈眩停住 2.5 秒）；狙擊槍（冷卻 9 秒，自動，單一直線高傷害但很細）；大招飛行機器人（冷卻 34 秒，召喚兩台持續機槍掃射約 12 秒，砲彈命中小範圍濺射、濺射與直擊同傷）。</li>
               <li><b>女法師</b>：普攻魔法彈；隕石術（冷卻 12 秒，手動，怪物密集區持續降下火球隕石）；冰霜新星（冷卻 16 秒，手動，範圍傷害＋減速 50% 持續 3 秒阻擋推進）；閃電鏈（冷卻 9 秒，自動，連鎖跳向附近 6 段、傷害逐跳衰減）；大招星辰墜落（冷卻 30 秒，轟擊正前方一整條寬幅範圍）。</li>
-              <li><b>修仙劍客</b>：基礎飛劍，抽到「飛劍強化」一次就變寬幅劍氣、每發橫掃 3 段（主目標全傷、另外兩段 15%→22%→30%），強化越多次橫幅越寬、第三次進化大劍氣，多重一樣分裂成多道劍氣（後期彈跳上限 3 次衰減／加傷害保留，唯一基礎進化）；萬劍訣（冷卻 12 秒，手動，天上持續降下大量飛劍）；御劍劍陣（冷卻 17 秒，手動，3~6 把飛劍結陣飛入戰場不規則斜向移動、碰牆反彈、碰牆第 3 次消散，碰到龍段斬擊，強化加劍數／範圍／速度／傷害但反彈次數不變，不圍繞主角）；大招天劍（冷卻 26 秒，腳下聚劍意、天劍向上貫穿整條直線高傷害）。</li>
+              <li><b>修仙劍客</b>：基礎飛劍，抽到「飛劍強化」一次就變寬幅劍氣、每發橫掃 3 段（主目標全傷、另外兩段 15%→22%→30%），強化越多次橫幅越寬、第三次進化大劍氣，多重一樣分裂成多道劍氣（後期彈跳上限 3 次衰減／加傷害保留，唯一基礎進化）；萬劍訣（冷卻 12 秒，手動，天上持續降下大量飛劍）；御劍劍陣（冷卻 17 秒，手動，3~6 把飛劍結陣飛入戰場不規則斜向移動、碰牆反彈、碰牆第 3 次消散，每把劍碰到龍段各自斬擊扣血跳字、同一段被多把劍碰到就多次扣血，強化加劍數／範圍／速度／傷害但反彈次數不變，不圍繞主角）；大招天劍（冷卻 26 秒，腳下聚劍意、天劍向上全貫穿到畫面外，不論中間有幾條龍，整條直線上的龍段全部命中，高傷害）。</li>
             </ul>
           </section>
           <section>
             <h3 className="font-black text-[var(--text)]">階段事件（約每 50 秒換一階段）</h3>
             <ul className="list-disc pl-5">
               <li>疾風龍群⚡：龍速大幅提升、疾風段血較低；鋼鐵護衛🛡：鋼鐵段擋普通攻擊，留技能打；惡魔炮擊😈：火球頻繁，看紅線閃；寶箱龍🎁：限時打爆得三選一＋★3；分裂龍✂：打爆變兩小段加速；護盾祭司✨：給鄰段護盾，先集火祭司；精英龍王👑：血量 6 倍，打爆得三選一＋★5；詛咒龍段☠：限時打爆全場龍減速 3.5 秒，放著不管詛咒爆發全龍加速 8 秒。階段擊殺達標另有階段獎勵三選一，連殺有計數。</li>
-              <li>稀有惡魔關卡：第 4／7／10…章（每 3 章後下一章）50% 出現，先跳 WARNING、地獄背景、全龍惡魔化（鋼鐵除外）、獎勵 x1.5，失敗重打不重骰。</li>
+              <li>惡魔特殊關：正式章節不會再隨機出現惡魔關；改為主畫面章節下方的主動挑戰入口（通關第 1 章後解鎖），以目前已通關的最高章強度開打，先跳 WARNING、地獄背景、約四分之一龍段惡魔化（血量 1.5 倍、火球頻繁），獎勵星星 x2，失敗不影響正式進度、通關也不推進章節。</li>
             </ul>
             <h3 className="font-black text-[var(--text)]">特殊龍段</h3>
             <ul className="list-disc pl-5">
               <li>鋼鐵龍段（中段後出現，灰色調＋🛡）：普通攻擊只剩 1/4 傷害且擋下彈道（貫穿／彈跳也停），技能可全額傷害。</li>
-              <li>惡魔龍段（後段出現，紅色調＋😈）：血量約 2.2 倍，會預警紅線後射火球；躲開紅線，被打中攻擊遞減（-1、-2、-3…）並短暫停火。護盾（紫圈）先吸收傷害，打爆祭司才解除。</li>
+              <li>惡魔龍段（正式章後段少量出現，紅色調＋😈）：血量約 2.2 倍（惡魔特殊關的惡魔段為 1.5 倍、比例約四分之一），會預警紅線後射火球；躲開紅線，被打中攻擊遞減（-1、-2、-3…）並短暫停火。護盾（紫圈）先吸收傷害，打爆祭司才解除。</li>
             </ul>
           </section>
           <section>
