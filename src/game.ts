@@ -101,13 +101,13 @@ export const CLASSES: Record<ClassId, ClassInfo> = {
       cooldown: 12,
     },
     skill3: {
-      name: "劍陣",
-      desc: "手動釋放：在怪物最密集處布劍陣 4 秒，持續傷害並使陣內龍段減速 50%",
+      name: "御劍護體",
+      desc: "手動釋放：3 把飛劍環繞自身旋轉 5 秒，碰到龍段就斬擊跳字；強化增加劍數（最多 6 把）、半徑、轉速與持續時間。跟萬劍訣天上落劍完全不同，是貼身護體技",
       cooldown: 17,
     },
     ult: {
       name: "天劍",
-      desc: "手動釋放：腳下起劍陣，天劍向上貫穿較粗的單一直線，高傷害（類似暴風箭）",
+      desc: "手動釋放：腳下聚劍意，天劍向上貫穿較粗的單一直線，高傷害（類似暴風箭）",
       cooldown: 26,
     },
   },
@@ -233,6 +233,12 @@ export interface BattleBuild {
   magnet: boolean;
   dodgeShield: boolean;
   skillRefund: boolean;
+  /** New cross-class synergies (max 1 each). */
+  comboSurge: boolean;
+  lastStand: boolean;
+  orbFrenzy: boolean;
+  /** Per-class qualitative talent (one per class, see availableTalents). */
+  classTalent: boolean;
 }
 
 export function freshBuild(): BattleBuild {
@@ -262,6 +268,10 @@ export function freshBuild(): BattleBuild {
     magnet: false,
     dodgeShield: false,
     skillRefund: false,
+    comboSurge: false,
+    lastStand: false,
+    orbFrenzy: false,
+    classTalent: false,
   };
 }
 
@@ -296,7 +306,11 @@ export type TalentId =
   | "chainlightning"
   | "magnet"
   | "dodgeshield"
-  | "skillrefund";
+  | "skillrefund"
+  | "combosurge"
+  | "laststand"
+  | "orbfrenzy"
+  | "classtalent";
 
 export interface TalentCard {
   id: TalentId;
@@ -365,6 +379,10 @@ const MAXES: Partial<Record<TalentId, number>> = {
   magnet: 1,
   dodgeshield: 1,
   skillrefund: 1,
+  combosurge: 1,
+  laststand: 1,
+  orbfrenzy: 1,
+  classtalent: 1,
 };
 
 function ownedCount(build: BattleBuild, id: TalentId): number {
@@ -393,6 +411,10 @@ function ownedCount(build: BattleBuild, id: TalentId): number {
     case "magnet": return build.magnet ? 1 : 0;
     case "dodgeshield": return build.dodgeShield ? 1 : 0;
     case "skillrefund": return build.skillRefund ? 1 : 0;
+    case "combosurge": return build.comboSurge ? 1 : 0;
+    case "laststand": return build.lastStand ? 1 : 0;
+    case "orbfrenzy": return build.orbFrenzy ? 1 : 0;
+    case "classtalent": return build.classTalent ? 1 : 0;
     case "attack": return 0; // repeatable filler, always available
   }
 }
@@ -491,7 +513,14 @@ export function availableTalents(
   if (!build.hasSkill3) {
     push("skill3", `取得新技能：${cls.skill3.name}`, cls.skill3.desc, "新技能", true);
   } else {
-    push("skill3up", `${cls.skill3.name}・強化`, `${cls.skill3.name}效果 +40%、冷卻 -15%（目前 Lv.${build.skill3Lv}）`, "技能加強");
+    push(
+      "skill3up",
+      `${cls.skill3.name}・強化`,
+      cls.id === "swordsman"
+        ? `御劍護體強化：飛劍變多（3→6 把）、環繞半徑更大、轉速更快、持續更久、斬擊 +40%，冷卻 -15%（目前 Lv.${build.skill3Lv}）`
+        : `${cls.skill3.name}效果 +40%、冷卻 -15%（目前 Lv.${build.skill3Lv}）`,
+      "技能加強",
+    );
   }
   // Qualitative synergies: change how you play, not just bigger numbers.
   if (build.critChance > 0) push("critboom", "連攜・暴擊爆炸", "暴擊命中時爆炸，波及左右鄰段 40% 攻擊傷害", "連攜", true);
@@ -501,6 +530,19 @@ export function availableTalents(
   if (build.hasSkill2 || build.hasUlt || build.hasSkill3) {
     push("skillrefund", "連攜・技能返還", "技能命中龍段時返還其他技能冷卻（每段 0.12 秒，上限 1.5 秒／次）", "連攜");
   }
+  // New cross-class synergies: reward streaks, danger and orb play.
+  push("combosurge", "連攜・連殺狂潮", "連殺達 15 以上時攻擊 +15%、射速 +25%，連殺不斷就不熄火", "連攜", true);
+  push("laststand", "連攜・背水一戰", "龍頭逼近防線（路徑後 30%）時全傷害 +35%，越危險打越痛", "連攜", true);
+  push("orbfrenzy", "連攜・接球狂熱", "接住綠球時所有技能冷卻 -1.2 秒，接球變成技能加速器", "連攜");
+  // One qualitative talent per class: changes the basic attack's shape.
+  const classCard: Record<ClassId, [string, string]> = {
+    archer: ["質變・獵風連珠", "每第 6 輪射擊額外射出 2 支側翼箭（80% 傷害），箭幕週期性爆發"],
+    gunner: ["質變・彈藥鏈", "每第 5 輪射擊額外打出 2 發連射子彈（70% 傷害），火力週期性爆發"],
+    swordsman: ["質變・劍心通明", "劍氣每發橫掃由 3 段變 5 段（主目標＋最近 4 段），多重每道劍氣都生效"],
+    mage: ["質變・元素共鳴", "魔法彈命中後分裂出一道共鳴彈，跳向附近另一段造成 40% 傷害"],
+  };
+  const [ctTitle, ctDesc] = classCard[cls.id];
+  push("classtalent", ctTitle, ctDesc, "職業質變", true, 1.4);
   return cards;
 }
 
@@ -561,6 +603,156 @@ export function applyTalent(build: BattleBuild, id: TalentId): BattleBuild {
     case "magnet": b.magnet = true; break;
     case "dodgeshield": b.dodgeShield = true; break;
     case "skillrefund": b.skillRefund = true; break;
+    case "combosurge": b.comboSurge = true; break;
+    case "laststand": b.lastStand = true; break;
+    case "orbfrenzy": b.orbFrenzy = true; break;
+    case "classtalent": b.classTalent = true; break;
   }
   return b;
+}
+
+// ------------------------------------------------------------------ pets
+// 寵物系統 (out of battle): equip ONE pet; in battle it stands at a
+// fixed bottom-right station (never follows the hero, fades aside when
+// the hero comes close) and auto-attacks / buffs. Three roles:
+// attack （小火龍範圍噴火 / 雷鳥閃電連鎖）, buff （花精靈攻擊+射速光環 /
+// 石像鬼龍減速+磁吸+護盾）, balanced （小機器人射擊+冷卻縮短 /
+// 貓頭鷹暴擊+星星加成 / 岩石巨人投石減速+護盾坦克）. Art: pets.png
+// (first six) + rock-giant.png, cut from the user's sheets.
+export type PetId =
+  | "fireDragon" | "thunderBird" | "flowerFairy"
+  | "gargoyle" | "robot" | "owl" | "rockGiant";
+export type PetRole = "attack" | "buff" | "balanced";
+
+export interface PetDef {
+  id: PetId;
+  name: string;
+  role: PetRole;
+  roleLabel: string;
+  /** Text-label glyph (tab / HUD lines); the drawn art is pets.png. */
+  emoji: string;
+  color: string;
+  desc: string;
+  /** Stars to unlock (level 1). */
+  unlockStars: number;
+  /** Cleared chapters required before it can be unlocked. */
+  unlockChapter: number;
+}
+
+export const PETS: Record<PetId, PetDef> = {
+  fireDragon: {
+    id: "fireDragon", name: "小火龍", role: "attack", roleLabel: "攻擊型",
+    emoji: "🐲", color: "#f97316",
+    desc: "固定右下角自動噴火，燒怪物密集處一整圈範圍傷害",
+    unlockStars: 30, unlockChapter: 0,
+  },
+  thunderBird: {
+    id: "thunderBird", name: "雷鳥", role: "attack", roleLabel: "攻擊型",
+    emoji: "🦅", color: "#facc15",
+    desc: "自動放閃電，從龍頭連鎖跳向附近多段，傷害逐跳衰減",
+    unlockStars: 100, unlockChapter: 2,
+  },
+  flowerFairy: {
+    id: "flowerFairy", name: "花精靈", role: "buff", roleLabel: "Buff 型",
+    emoji: "🧚", color: "#f9a8d4",
+    desc: "不打怪，專心光環：全程攻擊與射速提升",
+    unlockStars: 30, unlockChapter: 0,
+  },
+  gargoyle: {
+    id: "gargoyle", name: "石像鬼", role: "buff", roleLabel: "Buff 型",
+    emoji: "🗿", color: "#94a3b8",
+    desc: "威壓全場龍減速、綠球磁吸範圍大增，並定期給你護盾擋火球／紅球",
+    unlockStars: 100, unlockChapter: 2,
+  },
+  robot: {
+    id: "robot", name: "小機器人", role: "balanced", roleLabel: "均衡型",
+    emoji: "🤖", color: "#38bdf8",
+    desc: "像槍手大招的飛行機器人但常駐：自動射擊追打最近龍段，並定期縮短所有技能冷卻",
+    unlockStars: 30, unlockChapter: 0,
+  },
+  owl: {
+    id: "owl", name: "貓頭鷹", role: "balanced", roleLabel: "均衡型",
+    emoji: "🦉", color: "#a78bfa",
+    desc: "定期俯衝啄擊龍頭，並提升暴擊率與過關星星、寶箱／精英額外星星",
+    unlockStars: 80, unlockChapter: 1,
+  },
+  rockGiant: {
+    id: "rockGiant", name: "岩石巨人", role: "balanced", roleLabel: "均衡／坦克型",
+    emoji: "🪨", color: "#c9a86a",
+    desc: "坦克站樁：舉石投向怪物密集處，範圍傷害＋命中減速，並定期補護盾擋紅球／火球",
+    unlockStars: 120, unlockChapter: 3,
+  },
+};
+export const PET_IDS: PetId[] = [
+  "fireDragon", "thunderBird", "flowerFairy", "gargoyle", "robot", "owl",
+  "rockGiant",
+];
+export const PET_MAX_LV = 10;
+/** Star cost to raise a pet from lv to lv+1 (null at max). */
+export function petUpgradeCost(lv: number): number | null {
+  if (lv < 1 || lv >= PET_MAX_LV) return null;
+  return 12 + lv * 9;
+}
+/** Evolution stage by level: appearance grows at Lv.4 / 7 / 10. */
+export function petStage(lv: number): { stage: number; label: string } {
+  if (lv >= 10) return { stage: 3, label: "完全體" };
+  if (lv >= 7) return { stage: 2, label: "進化" };
+  if (lv >= 4) return { stage: 1, label: "成長" };
+  return { stage: 0, label: "幼年" };
+}
+
+/** Numeric effect of a pet at a level — single source for the battle
+ *  engine and the pet page text, so what the card says is what happens.
+ *  Pet damage is a modest share of basic DPS (spread / periodic), so a
+ *  pet helps without pinning the dragon at the spawn point; attack pets
+ *  target the front / densest area already on the path, never the
+ *  not-yet-entered tail. */
+export interface PetPower {
+  /** Seconds between auto actions (attack pets / robot / owl). */
+  cd: number;
+  /** Damage per hit as a multiple of current attack. */
+  mul: number;
+  radius: number;
+  jumps: number;
+  atkPct: number;
+  ratePct: number;
+  slowPct: number;
+  /** Seconds of 50% slow applied on hit (rock giant throw). */
+  slowDur: number;
+  shieldCd: number;
+  refund: number;
+  critPct: number;
+  starPct: number;
+}
+export function petPower(id: PetId, lv: number): PetPower {
+  const t = Math.max(0, Math.min(PET_MAX_LV, lv) - 1);
+  const base: PetPower = {
+    cd: 0, mul: 0, radius: 0, jumps: 0, atkPct: 0, ratePct: 0,
+    slowPct: 0, slowDur: 0, shieldCd: 0, refund: 0, critPct: 0, starPct: 0,
+  };
+  switch (id) {
+    case "fireDragon":
+      return { ...base, cd: 2.4, mul: 0.55 + 0.09 * t, radius: 58 + 3 * t };
+    case "thunderBird":
+      return { ...base, cd: 3.0, mul: 0.7 + 0.1 * t, jumps: 4 + Math.floor(t / 3) };
+    case "flowerFairy":
+      return { ...base, atkPct: 6 + 1.2 * t, ratePct: 5 + 1.0 * t };
+    case "gargoyle":
+      return { ...base, slowPct: 4 + 0.7 * t, shieldCd: 30 - 1.5 * t };
+    case "robot":
+      return { ...base, cd: 0.9, mul: 0.32 + 0.045 * t, refund: 0.4 + 0.05 * t };
+    case "owl":
+      return {
+        ...base, cd: 2.6, mul: 0.6 + 0.08 * t,
+        critPct: 4 + 0.8 * t, starPct: 8 + 1.5 * t,
+      };
+    case "rockGiant":
+      // Tank: slower, smaller AoE than the fire dragon, but every hit
+      // slows 50% and it keeps a shield up (start +1, periodic refill,
+      // cap 2 — same shield that blocks red orbs / demon fireballs).
+      return {
+        ...base, cd: 3.2, mul: 0.75 + 0.09 * t, radius: 52 + 2 * t,
+        slowDur: 1.6 + 0.15 * t, shieldCd: 34 - 1.6 * t,
+      };
+  }
 }

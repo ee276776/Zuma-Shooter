@@ -12,9 +12,16 @@ import {
   drawTalents,
   freshBuild,
   killsForLevel,
+  PETS,
+  PET_IDS,
+  PET_MAX_LV,
+  petPower,
+  petStage,
+  petUpgradeCost,
   segmentHp,
   type BattleBuild,
   type ClassId,
+  type PetId,
   type TalentCard,
 } from "./game";
 // Art/audio live in src/assets/*.ts as base64 data URLs, one file per
@@ -28,7 +35,32 @@ interface SaveData {
   clearedChapter: number;
   selectedClass: ClassId;
   muted: boolean;
+  /** Pet levels by id (0 = locked); pre-pet saves default to all locked. */
+  pets: Record<PetId, number>;
+  equippedPet: PetId | null;
   updatedAt: number;
+}
+const EMPTY_PETS: Record<PetId, number> = {
+  fireDragon: 0, thunderBird: 0, flowerFairy: 0,
+  gargoyle: 0, robot: 0, owl: 0, rockGiant: 0,
+};
+function normalizePets(raw: unknown): Record<PetId, number> {
+  const out = { ...EMPTY_PETS };
+  if (raw && typeof raw === "object") {
+    for (const id of PET_IDS) {
+      const v = (raw as Record<string, unknown>)[id];
+      if (typeof v === "number" && Number.isFinite(v)) {
+        out[id] = Math.min(PET_MAX_LV, Math.max(0, Math.floor(v)));
+      }
+    }
+  }
+  return out;
+}
+function normalizeEquipped(raw: unknown, pets: Record<PetId, number>): PetId | null {
+  return typeof raw === "string" && PET_IDS.includes(raw as PetId)
+    && pets[raw as PetId] > 0
+    ? (raw as PetId)
+    : null;
 }
 const SAVE_KEY = "zu-ma-zhi-ye-ban-save-v1";
 const DEFAULT_SAVE: SaveData = {
@@ -37,6 +69,8 @@ const DEFAULT_SAVE: SaveData = {
   clearedChapter: 0,
   selectedClass: "archer",
   muted: false,
+  pets: { ...EMPTY_PETS },
+  equippedPet: null,
   updatedAt: 0,
 };
 function loadLocalSave(): SaveData {
@@ -44,6 +78,7 @@ function loadLocalSave(): SaveData {
     const raw = window.localStorage.getItem(SAVE_KEY);
     if (!raw) return DEFAULT_SAVE;
     const parsed = JSON.parse(raw) as Partial<SaveData>;
+    const pets = normalizePets(parsed.pets);
     return {
       stars: Math.max(0, Math.floor(parsed.stars ?? 0)),
       baseAttackLv: Math.min(BASE_ATTACK_MAX, Math.max(0, Math.floor(parsed.baseAttackLv ?? 0))),
@@ -54,6 +89,8 @@ function loadLocalSave(): SaveData {
           ? parsed.selectedClass
           : "archer",
       muted: parsed.muted === true,
+      pets,
+      equippedPet: normalizeEquipped(parsed.equippedPet, pets),
       updatedAt: Math.max(0, Math.floor(parsed.updatedAt ?? 0)),
     };
   } catch {
@@ -83,7 +120,7 @@ const dragonImg = new Image();
 /** Front-facing portraits for the class-select screen, cut from the
  *  user's four-class sheet (text + ground shadow removed, equal height).
  *  Filled in as their chunks arrive; notify React so the home screen
- *  re-renders with the art. */
+ *  (class portraits + pet avatars) re-renders with the art. */
 const PORTRAITS: Partial<Record<ClassId, string>> = {};
 let portraitVersion = 0;
 const portraitListeners = new Set<() => void>();
@@ -93,8 +130,14 @@ function subscribePortraits(listener: () => void): () => void {
     portraitListeners.delete(listener);
   };
 }
+function notifyArtArrived() {
+  portraitVersion += 1;
+  portraitListeners.forEach((listener) => listener());
+}
 let gunnerShotUrl = "";
 let swordsmanSlashUrl = "";
+let petsUrl = "";
+let rockGiantUrl = "";
 function loadAsset(chunk: Promise<{ default: string }>, apply: (url: string) => void) {
   void chunk.then((m) => apply(m.default)).catch(() => undefined);
 }
@@ -106,8 +149,7 @@ function loadSheet(id: ClassId, chunk: Promise<{ default: string }>) {
 function loadPortrait(id: ClassId, chunk: Promise<{ default: string }>) {
   loadAsset(chunk, (url) => {
     PORTRAITS[id] = url;
-    portraitVersion += 1;
-    portraitListeners.forEach((listener) => listener());
+    notifyArtArrived();
   });
 }
 // Literal specifiers only: the bundler needs them static to split chunks.
@@ -191,6 +233,48 @@ const SNIPER_FRAME_T = 0.075; // 12 frames = 0.9s
 const SNIPER_HIT_FRAME = 3; // Frame 04 peak muzzle flash: damage lands
 const ROBOT_CELL_W = 148;
 const ROBOT_CELL_H = 118;
+
+// Pet atlas cut from the user's 6x6 sheet (columns in PET_IDS order:
+// 小火龍/雷鳥/花精靈/石像鬼/小機器人/貓頭鷹), white background keyed to
+// alpha (enclosed near-white also keyed, so wing/lightning/glow cores
+// read as translucent light on the dark field). Rows: 0 = front view
+// for menus, 1 = back-view battle idle, 2 = side wind-up, 3/4 = attack
+// frames, 5 = settle. Every frame shares the 208x126 cell and a
+// bottom-aligned baseline, so menu and battle sizes stay consistent
+// and the body does not jump between frames.
+const petsImg = new Image();
+loadAsset(import("./assets/pets"), (url) => {
+  petsUrl = url;
+  petsImg.src = url;
+  notifyArtArrived();
+});
+const PET_CELL_W = 208;
+const PET_CELL_H = 126;
+const PET_COL: Record<PetId, number> = {
+  fireDragon: 0, thunderBird: 1, flowerFairy: 2,
+  gargoyle: 3, robot: 4, owl: 5,
+  rockGiant: -1, // separate atlas below
+};
+// 岩石巨人 from the user's 6-frame vertical sheet （正面選單 / 背面待機 /
+// 舉石 / 投石 / 投石衝擊 / 收招）, cut into one row of 314x188 cells with
+// the body centre anchored at x=104 so the throw frames' flying rock
+// has room to the right and the body never jumps between frames.
+const rockGiantImg = new Image();
+loadAsset(import("./assets/rock-giant"), (url) => {
+  rockGiantUrl = url;
+  rockGiantImg.src = url;
+  notifyArtArrived();
+});
+const ROCK_CELL_W = 314;
+const ROCK_CELL_H = 188;
+const ROCK_ANCHOR_X = 104;
+// Pets never follow the hero: fixed station at the bottom-right, inside
+// the last S-bend between the y=416 and y=504 road rows and above the
+// ult button (bottom-right, ~96px), so it blocks neither the skill
+// buttons nor the hero lane. When the hero drags close underneath, the
+// pet fades and shrinks aside (see draw) so they never overlap.
+const PET_STATION_X = 338;
+const PET_STATION_Y = 460;
 
 // Dragon atlas cut from the user's gridded five-colour dragon sheet
 // (jade / ice / flame / thunder / gold), one 176px cell per sprite,
@@ -282,7 +366,7 @@ function pathPos(s: number): { x: number; y: number; angle: number } {
 }
 
 // ----------------------------------------------------------------- engine
-type SegKind = "normal" | "steel" | "demon" | "swift" | "chest" | "splitter" | "priest";
+type SegKind = "normal" | "steel" | "demon" | "swift" | "chest" | "splitter" | "priest" | "elite" | "curse";
 interface Segment {
   id: number;
   index: number;
@@ -305,6 +389,8 @@ interface Segment {
   stunUntil: number;
   /** Chest segment must be burst before this time or it turns normal. */
   chestUntil: number;
+  /** Curse segment: burst it in time for a global slow, or it hastens all dragons. */
+  curseUntil: number;
 }
 // ------------------------------------------------------- damage meter
 /** Where a point of damage came from, for the end-of-run table.
@@ -312,14 +398,14 @@ interface Segment {
  *  sustained zones, chains, robots and the burst window count toward
  *  the skill that dealt them; synergy procs get their own rows. */
 type DamageSource =
-  | "basic" | "skill2" | "skill3" | "extra" | "ult" | "critBoom" | "killChain";
+  | "basic" | "skill2" | "skill3" | "extra" | "ult" | "critBoom" | "killChain" | "pet";
 interface DamageStat { damage: number; casts: number; kills: number }
 type DamageStats = Record<DamageSource, DamageStat>;
 function freshDamageStats(): DamageStats {
   const row = (): DamageStat => ({ damage: 0, casts: 0, kills: 0 });
   return {
     basic: row(), skill2: row(), skill3: row(), extra: row(),
-    ult: row(), critBoom: row(), killChain: row(),
+    ult: row(), critBoom: row(), killChain: row(), pet: row(),
   };
 }
 
@@ -327,6 +413,8 @@ interface Projectile {
   x: number; y: number; vx: number; vy: number;
   /** Damage-meter attribution (robot bullets count as the ult). */
   source?: DamageSource;
+  /** Pet projectile: own hit radius + draw, never sword-qi splash. */
+  petShot?: boolean;
   pierce: number; bounce: number; hit: Set<number>; dead: boolean;
   dmgMul: number;
   /** Bounces already taken; the next hit decays by BOUNCE_DECAY. */
@@ -349,7 +437,7 @@ interface RainDrop {
 interface Zone {
   kind: ClassId; x: number; y: number; radius: number;
   slow?: boolean;
-  /** skill2 zone vs the swordsman's skill3 sword array. */
+  /** Sustained skill2 zone (the swordsman's skill3 is orbiting swords, not a zone). */
   source: DamageSource;
   start: number; until: number; tickAt: number;
   drops: RainDrop[]; dropAt: number;
@@ -371,7 +459,9 @@ interface UltAnim {
   start: number; hitDone: boolean;
 }
 /** Mage 閃電鏈 visual: jagged polyline hero -> chained segments. */
-interface ChainFx { pts: Array<{ x: number; y: number }>; until: number }
+interface ChainFx { pts: Array<{ x: number; y: number }>; until: number; color?: string }
+/** Expanding ring visual for pet area attacks. */
+interface PetFx { x: number; y: number; r: number; color: string; until: number }
 
 interface Engine {
   cls: ClassId;
@@ -426,9 +516,29 @@ interface Engine {
   skill3ReadyAt: number;
   nextId: number;
   burstUntil: number;
+  /** 御劍護體： orbiting swords around the hero until this time. */
+  orbitUntil: number;
+  orbitAngle: number;
+  orbitHitAt: Map<number, number>;
+  /** Volley counter for per-class qualitative talents. */
+  volleyCount: number;
+  /** Curse expiry: all dragons hastened until this time. */
+  curseHasteUntil: number;
   refundUsed: number;
   refundResetAt: number;
   over: "win" | "lose" | null;
+  /** Equipped pet (one per run, chosen on the pet page) + its timers. */
+  pet: { id: PetId; lv: number } | null;
+  petTimer: number;
+  petAuxTimer: number;
+  /** Cast facing: attack art faces right, -1 flips it toward the dragon. */
+  petFace: 1 | -1;
+  /** Rock giant's thrown boulder in flight; damage lands on impact. */
+  petRock: { fromX: number; fromY: number; x: number; y: number; at: number; mul: number; radius: number; slowDur: number } | null;
+  petFx: PetFx[];
+  /** Battle cast animation window (rows 2-5 of the pet atlas). */
+  petAnimStart: number;
+  petAnimUntil: number;
   /** Per-move cumulative damage / casts / kills for the result table. */
   dmgStats: DamageStats;
   /** Dragons whose retreat already hit the s=580 floor during the
@@ -453,7 +563,10 @@ const SEG_R = 16;
  *  head, so separate dragons never touch or merge. */
 const DRAGON_GAP = 68;
 
-function createEngine(cls: ClassId, chapter: number, baseAttackLv: number, demonStage = false): Engine {
+function createEngine(
+  cls: ClassId, chapter: number, baseAttackLv: number, demonStage = false,
+  pet: { id: PetId; lv: number } | null = null,
+): Engine {
   const info = chapterInfo(chapter);
   const total = info.segments;
   // Per-segment HP fluctuates around the rising base curve: a mix of
@@ -543,12 +656,17 @@ function createEngine(cls: ClassId, chapter: number, baseAttackLv: number, demon
       id: i, index: i, dragon: dragonOf[i] ?? 0, color: colorOf[i] ?? 0,
       s: sCursor, hp, maxHp: hp, kind, bonus,
       alive: true, slowUntil: 0, flash: 0, demonTimer: 3 + (i % 5),
-      shield: 0, markedUntil: 0, stunUntil: 0, chestUntil: 0,
+      shield: 0, markedUntil: 0, stunUntil: 0, chestUntil: 0, curseUntil: 0,
     });
   }
   return {
     cls, chapter, baseAttackLv,
-    build: { ...freshBuild(), critChance: baseAttackLv >= 5 ? 0.05 : 0, magnet: baseAttackLv >= 20 },
+    build: {
+      ...freshBuild(),
+      critChance: (baseAttackLv >= 5 ? 0.05 : 0)
+        + (pet?.id === "owl" ? petPower("owl", pet.lv).critPct / 100 : 0),
+      magnet: baseAttackLv >= 20,
+    },
     segments,
     projectiles: [], floaters: [], particles: [], zones: [], fireballs: [], fallingOrbs: [],
     ultAnim: null, heroX: W / 2, heroTargetX: W / 2, time: 0, fireTimer: 0.4,
@@ -557,18 +675,42 @@ function createEngine(cls: ClassId, chapter: number, baseAttackLv: number, demon
     sniperReadyAt: 0, sniperAnim: null, chainFx: [], grenades: [], robotsUntil: 0, robotsStart: 0, robotFireAt: 0,
     speedMul: 1, demonStage, phaseIdx: -1, phaseName: "", phaseDesc: "",
     phaseKillsStart: 0, banner: "", bannerUntil: 0, combo: 0, comboUntil: 0,
-    bestCombo: 0, shieldCharges: baseAttackLv >= 10 ? 1 : 0, rageUntil: 0,
+    bestCombo: 0,
+    shieldCharges: (baseAttackLv >= 10 ? 1 : 0)
+      + (pet?.id === "gargoyle" || pet?.id === "rockGiant" ? 1 : 0),
+    rageUntil: 0,
     catchBuffUntil: 0, bonusStars: 0, skill3ReadyAt: 0, nextId: total,
-    burstUntil: 0, refundUsed: 0, refundResetAt: 0,
+    burstUntil: 0, orbitUntil: 0, orbitAngle: 0, orbitHitAt: new Map(),
+    volleyCount: 0, curseHasteUntil: 0, refundUsed: 0, refundResetAt: 0,
     over: null, dmgStats: freshDamageStats(), shake: 0, lastShotSound: 0,
     retreatDisarmed: new Set(),
+    pet, petTimer: 1.2, petAuxTimer: 5, petFace: -1, petRock: null,
+    petFx: [], petAnimStart: 0, petAnimUntil: 0,
   };
 }
 
+function petPos(e: Engine): { x: number; y: number } {
+  // Fixed bottom-right station with a gentle idle bob; never follows.
+  return { x: PET_STATION_X, y: PET_STATION_Y + Math.sin(e.time * 3.2) * 3 };
+}
+/** Start the pet's cast animation (side wind-up -> attack -> settle). */
+function petCastAnim(e: Engine, dur: number): void {
+  e.petAnimStart = e.time;
+  e.petAnimUntil = e.time + dur;
+}
 function currentAttack(e: Engine): number {
   const cls = CLASSES[e.cls];
   const raw = cls.attack * baseAttackMultiplier(e.baseAttackLv) + e.runBonus * 1.75; // +- orb bonus scaled with HP
-  return Math.max(3, raw) * e.build.attackMul * (e.time < e.rageUntil ? 1.2 : 1);
+  let mul = e.build.attackMul * (e.time < e.rageUntil ? 1.2 : 1);
+  // 花精靈光環： attack up for the whole run.
+  if (e.pet?.id === "flowerFairy") mul *= 1 + petPower("flowerFairy", e.pet.lv).atkPct / 100;
+  // 連攜・連殺狂潮 / 背水一戰： streak and danger both raise damage.
+  if (e.build.comboSurge && e.combo >= 15) mul *= 1.15;
+  if (e.build.lastStand) {
+    const head = e.segments.find((seg) => seg.alive);
+    if (head && head.s > PATH_LEN * 0.7) mul *= 1.35;
+  }
+  return Math.max(3, raw) * mul;
 }
 /** Total stacked skill levels: acquiring + every enhancement layer.
  *  Late-game HP is thick enough that basic attack only sets up;
@@ -706,6 +848,8 @@ const PHASES = [
   { id: "chest", name: "寶箱龍", desc: "限時打爆金色寶箱段：獎勵三選一＋星星，逾時逃走" },
   { id: "splitter", name: "分裂龍", desc: "紫色分裂段打爆變兩小段加速：留範圍技能清小段" },
   { id: "priest", name: "護盾祭司", desc: "祭司段給鄰段護盾：先集火祭司，否則鄰段打不動" },
+  { id: "elite", name: "精英龍王", desc: "👑 精英龍王段血量 6 倍：打爆得三選一＋★5，留大招集火" },
+  { id: "curse", name: "詛咒龍段", desc: "☠ 詛咒段限時打爆：全場龍減速 3.5 秒；放著不管，詛咒爆發全龍加速" },
 ] as const;
 
 let mutedGlobal = false;
@@ -743,6 +887,7 @@ function triggerPhase(e: Engine, idx: number) {
       seg.maxHp = Math.max(seg.maxHp, seg.hp);
       if (kind === "demon") seg.demonTimer = 1 + done * 0.7;
       if (kind === "chest") seg.chestUntil = e.time + 70;
+      if (kind === "curse") seg.curseUntil = e.time + 45;
       done += 1;
     }
     return done;
@@ -754,6 +899,8 @@ function triggerPhase(e: Engine, idx: number) {
     case "chest": convert(1, 1, "chest", 1.3); break;
     case "splitter": convert(6, 4, "splitter", 0.9); break;
     case "priest": convert(3, 8, "priest", 1.1); break;
+    case "elite": convert(1, 1, "elite", 6); break;
+    case "curse": convert(3, 7, "curse", 1.15); break;
   }
 }
 
@@ -781,12 +928,21 @@ function damageSegment(
   // the rest stays with whatever landed the hit.
   const recordDamage = (effective: number) => {
     if (effective <= 0) return;
+    let rest = effective;
     if (marked && source !== "skill3") {
       e.dmgStats.skill3.damage += effective / 3;
-      e.dmgStats[source].damage += (effective * 2) / 3;
-    } else {
-      e.dmgStats[source].damage += effective;
+      rest = (effective * 2) / 3;
     }
+    // 花精靈 attack aura: the amplified share of every hit is credited
+    // to the pet row (its fire-rate share is not, so the row understates
+    // it slightly rather than double-counting).
+    if (e.pet?.id === "flowerFairy" && source !== "pet") {
+      const auraMul = 1 + petPower("flowerFairy", e.pet.lv).atkPct / 100;
+      const share = rest * (1 - 1 / auraMul);
+      e.dmgStats.pet.damage += share;
+      rest -= share;
+    }
+    e.dmgStats[source].damage += rest;
   };
   // Priest shield absorbs first: neighbours are hard to kill until the
   // priest segment itself is burst.
@@ -862,15 +1018,28 @@ function damageSegment(
     seg.kind === "demon" ? "#ef4444" : seg.kind === "steel" ? "#94a3b8"
       : seg.kind === "chest" ? "#fbbf24" : seg.kind === "splitter" ? "#c084fc"
       : seg.kind === "priest" ? "#a78bfa" : seg.kind === "swift" ? "#22d3ee"
+      : seg.kind === "elite" ? "#f59e0b" : seg.kind === "curse" ? "#84cc16"
       : (DRAGON_MAIN[dragonColorIdx(seg)] ?? "#4ade80"),
     special ? 30 : 12,
   );
   if (special && !mutedGlobal) beep(seg.kind === "chest" ? 1320 : 520, 0.18, "triangle", 0.08, seg.kind === "chest" ? 1980 : 260);
   if (seg.kind === "chest") {
-    e.bonusStars += 3;
+    e.bonusStars += 3 + (e.pet?.id === "owl" ? 1 : 0);
     e.pendingLevels += 1;
     addFloater(e, pos.x, pos.y - 44, "寶箱龍！三選一＋★3", "#fbbf24", true);
     e.shake = Math.max(e.shake, 0.2);
+  }
+  if (seg.kind === "elite") {
+    e.bonusStars += 5 + (e.pet?.id === "owl" ? 1 : 0);
+    e.pendingLevels += 1;
+    addFloater(e, pos.x, pos.y - 44, "精英龍王倒下！三選一＋★5", "#fbbf24", true);
+    e.shake = Math.max(e.shake, 0.3);
+  }
+  if (seg.kind === "curse") {
+    for (const other of e.segments) {
+      if (other.alive && other.s > 0) other.slowUntil = Math.max(other.slowUntil, e.time + 3.5);
+    }
+    addFloater(e, pos.x, pos.y - 44, "詛咒解除！全場龍減速", "#a3e635", true);
   }
   if (seg.kind === "priest") {
     for (const other of e.segments) {
@@ -889,7 +1058,7 @@ function damageSegment(
       color: seg.color, s: seg.s - 20 - k * SEG_SPACING, hp, maxHp: hp,
       kind: "swift" as SegKind, bonus: 0, alive: true, slowUntil: 0,
       flash: e.time + 0.15, demonTimer: 3, shield: 0, markedUntil: 0,
-      stunUntil: 0, chestUntil: 0,
+      stunUntil: 0, chestUntil: 0, curseUntil: 0,
     }));
     e.segments.splice(at + 1, 0, ...babies);
     e.total += 2;
@@ -1041,6 +1210,16 @@ function tryCastSkill3(e: Engine, muted: boolean): boolean {
     if (!muted) beep(1175, 0.18, "triangle", 0.07, 1568);
     return true;
   }
+  if (e.cls === "swordsman") {
+    // 御劍護體: flying swords orbit the hero and slash whatever dragon
+    // segment they touch — nothing like 萬劍訣's swords raining from
+    // the sky. Enhancements add swords (3->6), radius, spin and time.
+    e.dmgStats.skill3.casts += 1;
+    e.orbitUntil = e.time + 5 + lv * 0.8;
+    burst(e, e.heroX, HERO_Y - 48, "#7dd3fc", 22);
+    if (!muted) beep(1047, 0.25, "sawtooth", 0.06, 1568);
+    return true;
+  }
   const pt = densestPoint(e);
   if (!pt) { e.skill3ReadyAt = e.time; return false; }
   if (e.cls === "gunner") {
@@ -1079,15 +1258,18 @@ function tryCastSkill3(e: Engine, muted: boolean): boolean {
     }
     return true;
   }
-  // 劍陣: sustained damage + 50% slow inside the array.
-  e.dmgStats.skill3.casts += 1;
-  e.zones.push({
-    kind: "swordsman", x: pt.x, y: pt.y, radius: 92 + lv * 14, slow: true, source: "skill3",
-    start: e.time, until: e.time + 4 + lv * 0.6, tickAt: e.time,
-    drops: [], dropAt: e.time - 0.3,
-  });
-  if (!muted) beep(880, 0.25, "sawtooth", 0.06, 440);
   return true;
+}
+
+/** 御劍護體 parameters by enhancement level: 3->6 swords, wider ring,
+ *  faster spin. Shared by the step (slash checks) and the draw. */
+function orbitParams(e: Engine): { count: number; radius: number; spin: number } {
+  const lv = e.build.skill3Lv;
+  return {
+    count: Math.min(6, 3 + Math.ceil(lv * 0.75)),
+    radius: 96 + lv * 12,
+    spin: 2.6 + lv * 0.45,
+  };
 }
 
 function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
@@ -1107,6 +1289,13 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
       seg.kind = "normal";
       const pos = pathPos(seg.s);
       addFloater(e, pos.x, pos.y - 40, "寶箱龍逃走了…", "#fbbf24", true);
+    }
+    if (seg.kind === "curse" && seg.curseUntil > 0 && e.time > seg.curseUntil && seg.s > 0) {
+      seg.kind = "normal";
+      e.curseHasteUntil = e.time + 8;
+      const pos = pathPos(seg.s);
+      addFloater(e, pos.x, pos.y - 40, "詛咒爆發！全龍加速 8 秒", "#a3e635", true);
+      if (!muted) beep(196, 0.3, "sawtooth", 0.08, 98);
     }
     if (seg.kind !== "priest" || seg.s <= 0 || seg.s >= PATH_LEN) continue;
     for (let j = Math.max(0, i - 3); j <= Math.min(e.segments.length - 1, i + 3); j += 1) {
@@ -1148,7 +1337,9 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
   // keeps pace with talent-driven kill rate instead of the dragon
   // being eaten back and pinned at the spawn point.
   const dragonSpeed = (info.speed + 0.9 * (e.battleLv - 1))
+    * (e.pet?.id === "gargoyle" ? 1 - petPower("gargoyle", e.pet.lv).slowPct / 100 : 1)
     * (e.phaseName === "疾風龍群" ? 1.28 : 1)
+    * (e.time < e.curseHasteUntil ? 1.25 : 1)
     * (e.demonStage ? 1.08 : 1);
   // Retreat floor latch: retreat stops at head s=580 so a dragon
   // always threatens past the first turn — but toggling retreat at
@@ -1260,9 +1451,10 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
     orb.y += orb.vy * dt;
     if (orb.value > 0 && orb.y > HERO_Y - 190) {
       const dx = e.heroX - orb.x;
-      const magnetR = e.build.magnet ? 230 : 96;
+      const gargoyleMagnet = e.pet?.id === "gargoyle";
+      const magnetR = e.build.magnet || gargoyleMagnet ? 230 : 96;
       if (Math.abs(dx) < magnetR) {
-        orb.x += Math.sign(dx) * Math.min(Math.abs(dx), (e.build.magnet ? 330 : 170) * dt);
+        orb.x += Math.sign(dx) * Math.min(Math.abs(dx), (e.build.magnet || gargoyleMagnet ? 330 : 170) * dt);
       }
     }
     const caught = orb.y >= HERO_Y - 64 && Math.abs(orb.x - e.heroX) <= 58;
@@ -1275,6 +1467,12 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
       }
       e.runBonus = Math.min(24, e.runBonus + orb.value);
       if (orb.value > 0 && e.build.magnet) e.catchBuffUntil = e.time + 4;
+      if (orb.value > 0 && e.build.orbFrenzy) {
+        e.skill2ReadyAt = Math.max(e.time, e.skill2ReadyAt - 1.2);
+        e.ultReadyAt = Math.max(e.time, e.ultReadyAt - 1.2);
+        e.skill3ReadyAt = Math.max(e.time, e.skill3ReadyAt - 1.2);
+        addFloater(e, e.heroX, HERO_Y - 122, "接球狂熱！技能冷卻 -1.2s", "#4ade80", true);
+      }
       addFloater(
         e, e.heroX, HERO_Y - 96,
         orb.value > 0 ? `攻擊 +${orb.value}` : `攻擊 ${orb.value}`,
@@ -1314,10 +1512,14 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
   if (e.time >= e.stunUntil) {
     e.fireTimer -= dt;
     if (e.fireTimer <= 0) {
-      const rate = cls.fireRate * e.build.fireRateMul * (e.time < e.catchBuffUntil ? 1.4 : 1);
+      const rate = cls.fireRate * e.build.fireRateMul
+        * (e.pet?.id === "flowerFairy" ? 1 + petPower("flowerFairy", e.pet.lv).ratePct / 100 : 1)
+        * (e.time < e.catchBuffUntil ? 1.4 : 1)
+        * (e.build.comboSurge && e.combo >= 15 ? 1.25 : 1);
       e.fireTimer = 1 / rate;
       e.fireAnim = 1;
       e.dmgStats.basic.casts += 1; // one volley, however many projectiles
+      e.volleyCount += 1;
       const n = e.build.projectiles;
       // Multi-shot splits sword-qi into separate crescents too; a wider
       // fan keeps the wide crescents visibly apart instead of stacked.
@@ -1333,6 +1535,37 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
           extraLeft: Math.min(EXTRA_HIT_CAP, e.build.bounce + e.build.pierce),
           dmgMul: [1, 0.92, 0.85, 0.78][i] ?? 0.78, // multi-shot diminishing
         });
+      }
+      // Per-class qualitative talents: periodic extra side shots.
+      if (e.build.classTalent && e.cls === "archer" && e.volleyCount % 6 === 0) {
+        for (const dir of [-1, 1]) {
+          const angle = -Math.PI / 2 + dir * 0.18;
+          e.projectiles.push({
+            x: e.heroX, y: HERO_Y - 58,
+            vx: Math.cos(angle) * cls.projectileSpeed,
+            vy: Math.sin(angle) * cls.projectileSpeed,
+            pierce: e.build.pierce, bounce: e.build.bounce,
+            hit: new Set(), dead: false, bounced: 0,
+            extraLeft: Math.min(EXTRA_HIT_CAP, e.build.bounce + e.build.pierce),
+            dmgMul: 0.8,
+          });
+        }
+        addFloater(e, e.heroX, HERO_Y - 122, "獵風連珠！", "#34d399", true);
+      }
+      if (e.build.classTalent && e.cls === "gunner" && e.volleyCount % 5 === 0) {
+        for (const dir of [-1, 1]) {
+          const angle = -Math.PI / 2 + dir * 0.05;
+          e.projectiles.push({
+            x: e.heroX + dir * 10, y: HERO_Y - 58,
+            vx: Math.cos(angle) * cls.projectileSpeed,
+            vy: Math.sin(angle) * cls.projectileSpeed,
+            pierce: e.build.pierce, bounce: e.build.bounce,
+            hit: new Set(), dead: false, bounced: 0,
+            extraLeft: Math.min(EXTRA_HIT_CAP, e.build.bounce + e.build.pierce),
+            dmgMul: 0.7,
+          });
+        }
+        addFloater(e, e.heroX, HERO_Y - 122, "彈藥鏈！", "#f59e0b", true);
       }
       if (e.time - e.lastShotSound > 0.14) {
         e.lastShotSound = e.time;
@@ -1357,7 +1590,7 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
       if (!seg.alive || seg.s <= -SEG_R || seg.s >= PATH_LEN || p.hit.has(seg.id)) continue;
       const pos = pathPos(seg.s);
       const d = Math.hypot(pos.x - p.x, pos.y - p.y);
-      if (d < SEG_R + basicRadius(e) && d < bestDist) {
+      if (d < SEG_R + (p.petShot ? 9 : basicRadius(e)) && d < bestDist) {
         bestDist = d;
         target = seg;
       }
@@ -1373,7 +1606,24 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
     // Multi / pierce / bounce / sword-qi splash: all basic attack.
     // Robot bullets carry source "ult" so they land on the ult row.
     damageSegment(e, target, hitDmg, { source: p.source ?? "basic" });
-    if (e.cls === "swordsman" && e.build.swordLv >= 1) {
+    if (e.cls === "mage" && e.build.classTalent && !p.source && !wasSteel) {
+      // 元素共鳴: the magic orb resonates into the nearest other segment.
+      const tp = pathPos(target.s);
+      let next: Segment | null = null;
+      let nd = 170;
+      for (const seg of e.segments) {
+        if (!seg.alive || seg.s <= 0 || seg.s >= PATH_LEN || p.hit.has(seg.id)) continue;
+        const pos = pathPos(seg.s);
+        const d = Math.hypot(pos.x - tp.x, pos.y - tp.y);
+        if (d < nd) { nd = d; next = seg; }
+      }
+      if (next) {
+        const np = pathPos(next.s);
+        e.chainFx.push({ pts: [tp, np], until: e.time + 0.18 });
+        damageSegment(e, next, hitDmg * 0.4, { noChain: true, source: "basic" });
+      }
+    }
+    if (e.cls === "swordsman" && e.build.swordLv >= 1 && !p.petShot) {
       // Sword-qi sweep (from the first enhancement): the wide crescent
       // also cuts the two nearest other segments, so one shot always
       // lands on three segments. Each multi-shot crescent does this
@@ -1387,7 +1637,7 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
         })
         .filter((o) => o.d <= SWORD_QI_SPLASH_MAX_DIST)
         .sort((a, b) => a.d - b.d)
-        .slice(0, SWORD_QI_SPLASH_TARGETS);
+        .slice(0, e.build.classTalent ? 4 : SWORD_QI_SPLASH_TARGETS);
       for (const o of others) {
         p.hit.add(o.seg.id);
         damageSegment(e, o.seg, hitDmg * (SWORD_QI_SPLASH_MUL[e.build.swordLv] ?? 0.2), { source: "basic" });
@@ -1616,6 +1866,233 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
   // Keep the zone alive until its last weapons have landed and faded.
   e.zones = e.zones.filter((z) => e.time < z.until || z.drops.length > 0);
 
+  // --- 御劍護體: orbiting swords slash dragon segments they touch.
+  if (e.time < e.orbitUntil) {
+    const { count, radius, spin } = orbitParams(e);
+    e.orbitAngle += spin * dt;
+    const cx = e.heroX;
+    const cy = HERO_Y - 48;
+    const power = Math.pow(1.4, e.build.skill3Lv);
+    for (let i = 0; i < count; i += 1) {
+      const a = e.orbitAngle + (i / count) * Math.PI * 2;
+      const sx = cx + Math.cos(a) * radius;
+      const sy = cy + Math.sin(a) * radius * 0.82;
+      for (const seg of [...e.segments]) {
+        if (!seg.alive || seg.s <= 0 || seg.s >= PATH_LEN) continue;
+        if (e.time < (e.orbitHitAt.get(seg.id) ?? 0)) continue;
+        const pos = pathPos(seg.s);
+        if (Math.hypot(pos.x - sx, pos.y - sy) <= 34) {
+          e.orbitHitAt.set(seg.id, e.time + 0.5);
+          burst(e, pos.x, pos.y, "#7dd3fc", 7);
+          damageSegment(e, seg, atk * 0.9 * power, { skill: true, source: "skill3" });
+        }
+      }
+    }
+  }
+
+  // --- pet: fixed bottom-right station (never follows the hero),
+  // auto-attacks / buffs on its own timer, cast art flipped toward the
+  // dragon. Attack pets aim at the front / densest part already on the
+  // path (s > 320 preferred), never the not-yet-entered tail, and pet
+  // DPS is a modest share of basic DPS, so the dragon is helped back
+  // but never pinned at the spawn point.
+  if (e.pet) {
+    const pet = e.pet;
+    const power = petPower(pet.id, pet.lv);
+    const pp = petPos(e);
+    // Rock giant boulder lands: AoE damage + 50% slow on everything hit.
+    if (e.petRock && e.time >= e.petRock.at) {
+      const rock = e.petRock;
+      e.petRock = null;
+      e.petFx.push({ x: rock.x, y: rock.y, r: rock.radius, color: "#c9a86a", until: e.time + 0.45 });
+      burst(e, rock.x, rock.y, "#d6c39a", 20);
+      burst(e, rock.x, rock.y, "#8a7a5c", 12);
+      e.shake = Math.max(e.shake, 0.14);
+      addFloater(e, rock.x, rock.y - rock.radius - 8, "🪨 投石減速", "#e7d3a1");
+      if (!muted) beep(90, 0.22, "triangle", 0.07, 45);
+      for (const seg of [...e.segments]) {
+        if (!seg.alive || seg.s <= 0) continue;
+        const pos = pathPos(seg.s);
+        if (Math.hypot(pos.x - rock.x, pos.y - rock.y) <= rock.radius + SEG_R) {
+          seg.slowUntil = Math.max(seg.slowUntil, e.time + rock.slowDur);
+          damageSegment(e, seg, atk * rock.mul, { source: "pet" });
+        }
+      }
+    }
+    const frontSegs = e.segments.filter((seg) => seg.alive && seg.s > 0 && seg.s < PATH_LEN);
+    const onPath = frontSegs.filter((seg) => seg.s > 320);
+    const pool = onPath.length > 0 ? onPath : frontSegs;
+    e.petTimer -= dt;
+    if (e.petTimer <= 0 && pool.length > 0) {
+      if (pet.id === "fireDragon") {
+        e.petTimer = power.cd;
+        petCastAnim(e, 0.6);
+        e.dmgStats.pet.casts += 1;
+        // Densest spot on the path (same targeting as skill zones).
+        let best: Segment | null = null;
+        let bestCount = -1;
+        for (const seg of pool) {
+          let count = 0;
+          for (const other of pool) if (Math.abs(other.s - seg.s) < power.radius * 2) count += 1;
+          if (count > bestCount) { bestCount = count; best = seg; }
+        }
+        if (best) {
+          const c = pathPos(best.s);
+          e.petFace = c.x < pp.x ? -1 : 1;
+          e.petFx.push({ x: c.x, y: c.y, r: power.radius, color: "#f97316", until: e.time + 0.45 });
+          burst(e, c.x, c.y, "#fb923c", 22);
+          burst(e, pp.x, pp.y, "#f97316", 8);
+          if (!muted) beep(220, 0.2, "sawtooth", 0.05, 90);
+          for (const seg of [...e.segments]) {
+            if (!seg.alive || seg.s <= 0) continue;
+            const pos = pathPos(seg.s);
+            if (Math.hypot(pos.x - c.x, pos.y - c.y) <= power.radius + SEG_R) {
+              damageSegment(e, seg, atk * power.mul, { source: "pet" });
+            }
+          }
+        }
+      } else if (pet.id === "thunderBird") {
+        e.petTimer = power.cd;
+        petCastAnim(e, 0.6);
+        e.dmgStats.pet.casts += 1;
+        const pts: Array<{ x: number; y: number }> = [{ x: pp.x, y: pp.y }];
+        const hitIds = new Set<number>();
+        let cur: Segment | null = pool[0] ?? null;
+        if (cur) e.petFace = pathPos(cur.s).x < pp.x ? -1 : 1;
+        for (let jump = 0; jump < power.jumps && cur; jump += 1) {
+          const pos = pathPos(cur.s);
+          pts.push({ x: pos.x, y: pos.y });
+          hitIds.add(cur.id);
+          burst(e, pos.x, pos.y, "#fde047", 6);
+          damageSegment(e, cur, atk * power.mul * Math.pow(0.85, jump), { source: "pet" });
+          let next: Segment | null = null;
+          let nd = 175;
+          for (const seg of e.segments) {
+            if (!seg.alive || seg.s <= 0 || seg.s >= PATH_LEN || hitIds.has(seg.id)) continue;
+            const sp = pathPos(seg.s);
+            const d = Math.hypot(sp.x - pos.x, sp.y - pos.y);
+            if (d < nd) { nd = d; next = seg; }
+          }
+          cur = next;
+        }
+        e.chainFx.push({ pts, until: e.time + 0.26, color: "#fde047" });
+        if (!muted) beep(2093, 0.12, "square", 0.035, 1047);
+      } else if (pet.id === "robot") {
+        e.petTimer = power.cd;
+        let nearest: Segment | null = null;
+        let nd = Infinity;
+        for (const seg of pool) {
+          const pos = pathPos(seg.s);
+          const d = Math.hypot(pos.x - pp.x, pos.y - pp.y);
+          if (d < nd) { nd = d; nearest = seg; }
+        }
+        if (nearest) {
+          e.petFace = pathPos(nearest.s).x < pp.x ? -1 : 1;
+          petCastAnim(e, 0.38);
+          e.dmgStats.pet.casts += 1;
+          const pos = pathPos(nearest.s);
+          const ang = Math.atan2(pos.y - pp.y, pos.x - pp.x);
+          const swordMul = e.cls === "swordsman" ? (SWORD_DMG[e.build.swordLv] ?? 1) : 1;
+          e.projectiles.push({
+            x: pp.x, y: pp.y,
+            vx: Math.cos(ang) * 620, vy: Math.sin(ang) * 620,
+            pierce: 0, bounce: 0, hit: new Set(), dead: false, bounced: 0, extraLeft: 0,
+            source: "pet", petShot: true,
+            dmgMul: power.mul / swordMul,
+          });
+          if (!muted && e.time - e.lastShotSound > 0.2) {
+            e.lastShotSound = e.time;
+            beep(520, 0.05, "square", 0.025, 260);
+          }
+        }
+      } else if (pet.id === "owl") {
+        e.petTimer = power.cd;
+        const front = pool[0];
+        if (front) {
+          e.petFace = pathPos(front.s).x < pp.x ? -1 : 1;
+          petCastAnim(e, 0.6);
+          e.dmgStats.pet.casts += 1;
+          const pos = pathPos(front.s);
+          e.petFx.push({ x: pos.x, y: pos.y, r: 30, color: "#a78bfa", until: e.time + 0.35 });
+          burst(e, pos.x, pos.y, "#c4b5fd", 12);
+          addFloater(e, pos.x, pos.y - 40, "🦉 俯衝", "#c4b5fd");
+          damageSegment(e, front, atk * power.mul, { source: "pet" });
+        }
+      } else if (pet.id === "rockGiant") {
+        e.petTimer = power.cd;
+        // Densest spot on the path (same targeting as the fire dragon);
+        // the boulder flies there and damage + slow land on impact,
+        // timed to the throw/impact frames.
+        let best: Segment | null = null;
+        let bestCount = -1;
+        for (const seg of pool) {
+          let count = 0;
+          for (const other of pool) if (Math.abs(other.s - seg.s) < power.radius * 2) count += 1;
+          if (count > bestCount) { bestCount = count; best = seg; }
+        }
+        if (best && !e.petRock) {
+          const c = pathPos(best.s);
+          e.petFace = c.x < pp.x ? -1 : 1;
+          petCastAnim(e, 0.95);
+          e.dmgStats.pet.casts += 1;
+          e.petRock = {
+            fromX: pp.x + e.petFace * 26, fromY: pp.y - 34,
+            x: c.x, y: c.y, at: e.time + 0.58,
+            mul: power.mul, radius: power.radius, slowDur: power.slowDur,
+          };
+          if (!muted) beep(160, 0.18, "triangle", 0.05, 80);
+        }
+      } else {
+        e.petTimer = 1; // buff pets act on the aux timer below
+      }
+    }
+    // Aux timer: buff pulses / shield regen / cooldown refund.
+    e.petAuxTimer -= dt;
+    if (e.petAuxTimer <= 0) {
+      if (pet.id === "flowerFairy") {
+        e.petAuxTimer = 6;
+        e.petFace = -1;
+        petCastAnim(e, 0.7);
+        e.dmgStats.pet.casts += 1;
+        burst(e, pp.x, pp.y, "#f9a8d4", 12);
+        addFloater(e, pp.x, pp.y - 34, `🌸 光環 攻擊+${power.atkPct.toFixed(0)}% 射速+${power.ratePct.toFixed(0)}%`, "#f9a8d4");
+      } else if (pet.id === "gargoyle") {
+        e.petAuxTimer = power.shieldCd;
+        if (e.shieldCharges < 2) {
+          e.petFace = -1;
+          petCastAnim(e, 0.7);
+          e.shieldCharges += 1;
+          e.dmgStats.pet.casts += 1;
+          burst(e, e.heroX, HERO_Y - 50, "#94a3b8", 16);
+          addFloater(e, e.heroX, HERO_Y - 110, "🗿 石像鬼護盾 +1", "#cbd5e1", true);
+          if (!muted) beep(392, 0.18, "triangle", 0.06, 587);
+        }
+      } else if (pet.id === "rockGiant") {
+        // Tank shield refill (blocks one red orb / fireball penalty,
+        // cap 2). Not counted as a cast: the throws are the casts.
+        e.petAuxTimer = power.shieldCd;
+        if (e.shieldCharges < 2) {
+          e.shieldCharges += 1;
+          if (e.time >= e.petAnimUntil) { e.petFace = -1; petCastAnim(e, 0.7); }
+          burst(e, e.heroX, HERO_Y - 50, "#c9a86a", 16);
+          addFloater(e, e.heroX, HERO_Y - 110, "🪨 岩石巨人護盾 +1", "#e7d3a1", true);
+          if (!muted) beep(330, 0.18, "triangle", 0.06, 494);
+        }
+      } else if (pet.id === "robot") {
+        e.petAuxTimer = 5;
+        e.petFace = -1;
+        petCastAnim(e, 0.4);
+        e.skill2ReadyAt = Math.max(e.time, e.skill2ReadyAt - power.refund);
+        e.ultReadyAt = Math.max(e.time, e.ultReadyAt - power.refund);
+        e.skill3ReadyAt = Math.max(e.time, e.skill3ReadyAt - power.refund);
+        addFloater(e, pp.x, pp.y - 34, `🤖 技能冷卻 -${power.refund.toFixed(2)}s`, "#7dd3fc");
+      } else {
+        e.petAuxTimer = 5;
+      }
+    }
+    e.petFx = e.petFx.filter((f) => e.time < f.until);
+  }
+
   // --- cleanup fx
   e.floaters = e.floaters.filter((f) => e.time < f.until);
   e.chainFx = e.chainFx.filter((f) => e.time < f.until);
@@ -1717,6 +2194,16 @@ function drawGateOrb(
   ctx.fillStyle = "#ffffff";
   ctx.fillText(label, 0, 1);
   ctx.restore();
+}
+
+function burstGlow(ctx: CanvasRenderingContext2D, x: number, y: number) {
+  const g = ctx.createRadialGradient(x, y, 1, x, y, 18);
+  g.addColorStop(0, "rgba(186,230,253,0.8)");
+  g.addColorStop(1, "rgba(56,189,248,0)");
+  ctx.fillStyle = g;
+  ctx.beginPath();
+  ctx.arc(x, y, 18, 0, Math.PI * 2);
+  ctx.fill();
 }
 
 // ------------------------------------------------------------------ drawing
@@ -2046,6 +2533,8 @@ function drawGame(ctx: CanvasRenderingContext2D, e: Engine) {
         : seg.kind === "chest" ? "rgba(251,191,36,0.45)"
         : seg.kind === "splitter" ? "rgba(192,132,252,0.40)"
         : seg.kind === "priest" ? "rgba(167,139,250,0.40)"
+        : seg.kind === "elite" ? "rgba(245,158,11,0.5)"
+        : seg.kind === "curse" ? "rgba(132,204,22,0.45)"
         : null;
       if (overlay) {
         const pos = pathPos(seg.s);
@@ -2135,10 +2624,12 @@ function drawGame(ctx: CanvasRenderingContext2D, e: Engine) {
     ctx.fillStyle =
       e.time < seg.slowUntil ? "#a5f3fc" : seg.kind === "steel" ? "#fde68a" : seg.kind === "demon" ? "#ffb37a"
       : seg.kind === "chest" ? "#fde047" : seg.kind === "splitter" ? "#e9d5ff"
-      : seg.kind === "priest" ? "#ddd6fe" : seg.kind === "swift" ? "#a5f3fc" : "#ffffff";
+      : seg.kind === "priest" ? "#ddd6fe" : seg.kind === "swift" ? "#a5f3fc"
+      : seg.kind === "elite" ? "#fde68a" : seg.kind === "curse" ? "#d9f99d" : "#ffffff";
     ctx.fillText(label, pos.x, pos.y + 1);
     const icons: Partial<Record<SegKind, string>> = {
       demon: "😈", steel: "🛡", swift: "⚡", chest: "🎁", splitter: "✂", priest: "✨",
+      elite: "👑", curse: "☠",
     };
     const icon = icons[seg.kind];
     if (icon) {
@@ -2153,6 +2644,15 @@ function drawGame(ctx: CanvasRenderingContext2D, e: Engine) {
       ctx.lineWidth = 2.5;
       ctx.beginPath();
       ctx.arc(pos.x, pos.y, 20, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+    if (seg.kind === "elite" || seg.kind === "curse") {
+      ctx.save();
+      ctx.strokeStyle = seg.kind === "elite" ? "#f59e0b" : "#84cc16";
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.arc(pos.x, pos.y, seg.kind === "elite" ? 24 : 21, 0, Math.PI * 2);
       ctx.stroke();
       ctx.restore();
     }
@@ -2288,7 +2788,7 @@ function drawGame(ctx: CanvasRenderingContext2D, e: Engine) {
     ctx.save();
     ctx.globalAlpha = Math.max(0, Math.min(1, (fx.until - e.time) * 4));
     ctx.lineCap = "round";
-    for (const [width, color] of [[5, "rgba(167,139,250,0.55)"], [2.2, "#ede9fe"]] as Array<[number, string]>) {
+    for (const [width, color] of [[5, fx.color ?? "rgba(167,139,250,0.55)"], [2.2, "#ede9fe"]] as Array<[number, string]>) {
       ctx.strokeStyle = color;
       ctx.lineWidth = width;
       ctx.beginPath();
@@ -2329,7 +2829,19 @@ function drawGame(ctx: CanvasRenderingContext2D, e: Engine) {
     ctx.save();
     ctx.translate(p.x, p.y);
     ctx.rotate(ang + Math.PI / 2);
-    if (e.cls === "archer" && arrowImg.complete && arrowImg.naturalWidth > 0) {
+    if (p.petShot) {
+      // 小機器人 bullet: small sky-blue orb with a trail.
+      const g = ctx.createRadialGradient(0, 0, 1, 0, 0, 9);
+      g.addColorStop(0, "#ffffff");
+      g.addColorStop(0.45, "#38bdf8");
+      g.addColorStop(1, "rgba(2,132,199,0)");
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.arc(0, 0, 9, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = "rgba(56,189,248,0.5)";
+      ctx.fillRect(-1.6, 5, 3.2, 11);
+    } else if (e.cls === "archer" && arrowImg.complete && arrowImg.naturalWidth > 0) {
       ctx.drawImage(arrowImg, -5, -20, 10, 40);
     } else if (e.cls === "gunner") {
       ctx.fillStyle = "#fde68a";
@@ -2505,6 +3017,239 @@ function drawGame(ctx: CanvasRenderingContext2D, e: Engine) {
     ctx.fill();
   }
 
+  // Pet at its fixed bottom-right station, from the user's sheets:
+  // back-view idle, cast frames while its action plays, flipped toward
+  // the dragon. Evolution stage grows the body and adds light effects
+  // (orbiting starlight / light wings / halo, no emoji); buff pets show
+  // a pulsing aura ring so the buff reads at a glance. When the hero
+  // drags into the bottom-right corner the pet fades/shrinks aside so
+  // the two never overlap or block the hero's view.
+  for (const fx of e.petFx) {
+    const t = Math.max(0, (fx.until - e.time) / 0.45);
+    ctx.save();
+    ctx.globalAlpha = 0.55 * t;
+    ctx.strokeStyle = fx.color;
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.arc(fx.x, fx.y, fx.r * (1.15 - 0.35 * t), 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.globalAlpha = 0.16 * t;
+    ctx.fillStyle = fx.color;
+    ctx.beginPath();
+    ctx.arc(fx.x, fx.y, fx.r * (1.15 - 0.35 * t), 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+  // Rock giant's boulder in flight: arcs from its hands to the target.
+  if (e.petRock) {
+    const rock = e.petRock;
+    const t = Math.max(0, Math.min(1, 1 - (rock.at - e.time) / 0.58));
+    const rx = rock.fromX + (rock.x - rock.fromX) * t;
+    const ry = rock.fromY + (rock.y - rock.fromY) * t - Math.sin(t * Math.PI) * 46;
+    ctx.save();
+    ctx.fillStyle = "rgba(0,0,0,0.3)";
+    ctx.beginPath();
+    ctx.ellipse(rock.x, rock.y + 6, 14 * t + 4, 4, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = "#9a8a72";
+    ctx.strokeStyle = "#5c5040";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(rx, ry, 11, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = "#c4b294";
+    ctx.beginPath();
+    ctx.arc(rx - 3, ry - 3, 4, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+  if (e.pet) {
+    const def = PETS[e.pet.id];
+    const { stage } = petStage(e.pet.lv);
+    const pp = petPos(e);
+    const isRock = e.pet.id === "rockGiant";
+    // Hero proximity yield: fade to 25% and shrink to 82% when the hero
+    // is dragged right under the station, full size/opacity beyond 110px.
+    const yieldF = Math.max(0, Math.min(1, (Math.abs(e.heroX - pp.x) - 40) / 70));
+    const petAlpha = 0.25 + 0.75 * yieldF;
+    const petScale = 0.82 + 0.18 * yieldF;
+    // Same cell aspect as the menu portrait; body grows with stage.
+    const dw = (isRock ? 138 + stage * 9 : 112 + stage * 10) * petScale;
+    const dh = isRock ? (dw * ROCK_CELL_H) / ROCK_CELL_W : (dw * PET_CELL_H) / PET_CELL_W;
+    ctx.save();
+    ctx.globalAlpha = petAlpha;
+    ctx.beginPath();
+    ctx.ellipse(pp.x, pp.y + dh / 2 - 2, 20 + stage * 3, 5, 0, 0, Math.PI * 2);
+    ctx.fillStyle = "rgba(0,0,0,0.35)";
+    ctx.fill();
+    const glow = ctx.createRadialGradient(pp.x, pp.y, 2, pp.x, pp.y, dw * 0.52);
+    glow.addColorStop(0, `${def.color}${stage >= 3 ? "66" : "40"}`);
+    glow.addColorStop(1, `${def.color}00`);
+    ctx.fillStyle = glow;
+    ctx.beginPath();
+    ctx.arc(pp.x, pp.y, dw * 0.52, 0, Math.PI * 2);
+    ctx.fill();
+    if (def.role === "buff") {
+      const pulse = 1 + Math.sin(e.time * 4) * 0.08;
+      ctx.strokeStyle = def.color;
+      ctx.globalAlpha = 0.65 * petAlpha;
+      ctx.lineWidth = 2.5;
+      ctx.setLineDash([6, 7]);
+      ctx.beginPath();
+      ctx.arc(pp.x, pp.y, dw * 0.4 * pulse, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.globalAlpha = petAlpha;
+    }
+    // 進化光翼 (stage >= 2): soft light wings behind the body.
+    if (stage >= 2) {
+      for (const dir of [-1, 1]) {
+        ctx.save();
+        ctx.translate(pp.x + dir * dw * 0.3, pp.y - dh * 0.12);
+        ctx.rotate(dir * -0.5);
+        const wing = ctx.createRadialGradient(0, 0, 1, 0, 0, dw * 0.34);
+        wing.addColorStop(0, "rgba(255,255,255,0.5)");
+        wing.addColorStop(0.55, `${def.color}55`);
+        wing.addColorStop(1, `${def.color}00`);
+        ctx.fillStyle = wing;
+        ctx.beginPath();
+        ctx.ellipse(0, 0, dw * 0.34, dh * 0.2, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+    }
+    // Frame: back-view idle; while casting, side wind-up -> attack
+    // frames -> settle. Attack art faces right; flip it toward the
+    // dragon (petFace is set from the cast target).
+    let row = 1;
+    if (e.time < e.petAnimUntil) {
+      const span = Math.max(0.01, e.petAnimUntil - e.petAnimStart);
+      const t = (e.time - e.petAnimStart) / span;
+      // Rock giant holds the lift longer （舉石 -> 投石 -> 衝擊 -> 收招）.
+      row = isRock
+        ? (t < 0.34 ? 2 : t < 0.58 ? 3 : t < 0.82 ? 4 : 5)
+        : (t < 0.18 ? 2 : t < 0.55 ? 3 : t < 0.85 ? 4 : 5);
+    }
+    const petImg = isRock ? rockGiantImg : petsImg;
+    if (petImg.complete && petImg.naturalWidth > 0) {
+      ctx.save();
+      ctx.translate(pp.x, pp.y);
+      if (e.petFace < 0) ctx.scale(-1, 1);
+      if (isRock) {
+        // Body centre anchored at ROCK_ANCHOR_X in the cell.
+        ctx.drawImage(
+          petImg,
+          row * ROCK_CELL_W, 0, ROCK_CELL_W, ROCK_CELL_H,
+          -(dw * ROCK_ANCHOR_X) / ROCK_CELL_W, -dh / 2, dw, dh,
+        );
+      } else {
+        ctx.drawImage(
+          petImg,
+          PET_COL[e.pet.id] * PET_CELL_W, row * PET_CELL_H, PET_CELL_W, PET_CELL_H,
+          -dw / 2, -dh / 2, dw, dh,
+        );
+      }
+      ctx.restore();
+    } else {
+      ctx.fillStyle = def.color;
+      ctx.beginPath();
+      ctx.arc(pp.x, pp.y, 18, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    // 成長星光 (stage >= 1): four-point stars orbiting the pet.
+    if (stage >= 1) {
+      const n = stage + 2;
+      for (let i = 0; i < n; i += 1) {
+        const a = e.time * 2.2 + (i / n) * Math.PI * 2;
+        const sx = pp.x + Math.cos(a) * dw * 0.42;
+        const sy = pp.y + Math.sin(a) * dh * 0.52;
+        const r = 4.5 + Math.sin(e.time * 5 + i * 1.7) * 1.4;
+        ctx.save();
+        ctx.globalAlpha = 0.85 * petAlpha;
+        ctx.fillStyle = "#fff7d6";
+        ctx.shadowColor = def.color;
+        ctx.shadowBlur = 7;
+        ctx.beginPath();
+        ctx.moveTo(sx, sy - r);
+        ctx.quadraticCurveTo(sx, sy, sx + r, sy);
+        ctx.quadraticCurveTo(sx, sy, sx, sy + r);
+        ctx.quadraticCurveTo(sx, sy, sx - r, sy);
+        ctx.quadraticCurveTo(sx, sy, sx, sy - r);
+        ctx.fill();
+        ctx.restore();
+      }
+    }
+    // 完全體光環 (stage 3): golden halo above the head.
+    if (stage >= 3) {
+      ctx.save();
+      ctx.strokeStyle = "rgba(253,224,71,0.95)";
+      ctx.lineWidth = 2.5;
+      ctx.shadowColor = "#facc15";
+      ctx.shadowBlur = 9;
+      ctx.beginPath();
+      ctx.ellipse(pp.x, pp.y - dh * 0.52, dw * 0.16, dh * 0.07, 0, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+    // level badge
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.font = "900 10px sans-serif";
+    const label = `Lv.${e.pet.lv}`;
+    const wLabel = ctx.measureText(label).width + 10;
+    ctx.fillStyle = "rgba(0,0,0,0.65)";
+    ctx.beginPath();
+    ctx.roundRect(pp.x - wLabel / 2, pp.y + dh * 0.4, wLabel, 15, 7);
+    ctx.fill();
+    ctx.fillStyle = def.color;
+    ctx.fillText(label, pp.x, pp.y + dh * 0.4 + 8);
+    ctx.restore();
+    ctx.textBaseline = "alphabetic";
+  }
+
+  // 御劍護體: swords circling the hero (tangent-pointing, with trails),
+  // clearly distinct from 萬劍訣's sky-falling swords.
+  if (e.time < e.orbitUntil) {
+    const { count, radius } = orbitParams(e);
+    const cx = e.heroX;
+    const cy = HERO_Y - 48;
+    ctx.save();
+    ctx.strokeStyle = "rgba(125,211,252,0.35)";
+    ctx.lineWidth = 2;
+    ctx.setLineDash([6, 8]);
+    ctx.beginPath();
+    ctx.ellipse(cx, cy, radius, radius * 0.82, 0, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    for (let i = 0; i < count; i += 1) {
+      const a = e.orbitAngle + (i / count) * Math.PI * 2;
+      const sx = cx + Math.cos(a) * radius;
+      const sy = cy + Math.sin(a) * radius * 0.82;
+      // trail arc behind the sword
+      ctx.strokeStyle = "rgba(125,211,252,0.5)";
+      ctx.lineWidth = 5;
+      ctx.lineCap = "round";
+      ctx.beginPath();
+      ctx.ellipse(cx, cy, radius, radius * 0.82, 0, a - 0.55, a - 0.08);
+      ctx.stroke();
+      ctx.save();
+      ctx.translate(sx, sy);
+      ctx.rotate(a + Math.PI / 2 + Math.PI); // blade along travel direction
+      if (skillRainImg.complete && skillRainImg.naturalWidth > 0) {
+        ctx.drawImage(skillRainImg, 0, 60, 32, 60, -14, -30, 28, 52);
+      } else {
+        ctx.fillStyle = "#e0f2fe";
+        ctx.beginPath();
+        ctx.moveTo(0, -26); ctx.lineTo(5, 8); ctx.lineTo(-5, 8);
+        ctx.closePath(); ctx.fill();
+      }
+      ctx.restore();
+      burstGlow(ctx, sx, sy);
+    }
+    ctx.restore();
+  }
+
   // Sniper rifle (gunner extra skill): the user's 12 frames in order
   // beside the hero — idle, muzzle flash peak (damage lands), smoke
   // and shell, settle. Drawn downscaled from the 196x340 cell so it
@@ -2632,7 +3377,7 @@ interface HudState {
   hasSniper: boolean; sniperCd: number; robotsLeft: number; swordLv: number;
   phaseName: string; phaseDesc: string; combo: number; shieldCharges: number;
   hasSkill3: boolean; skill3Cd: number; bonusStars: number; demonStage: boolean;
-  skillLv: number; skillMul: number; burstLeft: number;
+  skillLv: number; skillMul: number; burstLeft: number; orbitLeft: number;
 }
 
 /** One row of the end-of-run damage table. */
@@ -2660,6 +3405,12 @@ function damageRows(e: Engine): DamageRow[] {
       color: "#fbbf24", show: Boolean(cls.extraSkill) && b.hasSniper,
     },
     { id: "ult", label: `大招・${cls.ult.name}`, color: "#f87171", show: b.hasUlt },
+    {
+      id: "pet",
+      label: e.pet ? `寵物・${PETS[e.pet.id].name} Lv.${e.pet.lv}` : "寵物",
+      color: e.pet ? PETS[e.pet.id].color : "#f9a8d4",
+      show: e.pet !== null,
+    },
     { id: "critBoom", label: "連攜・暴擊爆炸", color: "#fde047", show: b.critBoom },
     { id: "killChain", label: "連攜・擊殺閃電", color: "#facc15", show: b.chainLightning },
   ];
@@ -2671,8 +3422,128 @@ function damageRows(e: Engine): DamageRow[] {
     .sort((a, b2) => b2.damage - a.damage);
 }
 
+/** Human-readable pet effect at a level (same petPower numbers the
+ *  engine uses, so the card never promises what battle does not do). */
+function petEffectText(id: PetId, lv: number): string {
+  const pw = petPower(id, lv);
+  switch (id) {
+    case "fireDragon":
+      return `每 ${pw.cd} 秒噴火：密集處半徑 ${Math.round(pw.radius)} 內每段 ${pw.mul.toFixed(2)} 倍攻擊傷害`;
+    case "thunderBird":
+      return `每 ${pw.cd} 秒閃電連鎖 ${pw.jumps} 段：首段 ${pw.mul.toFixed(2)} 倍攻擊、逐跳衰減 15%`;
+    case "flowerFairy":
+      return `光環全程：攻擊 +${pw.atkPct.toFixed(1)}%、射速 +${pw.ratePct.toFixed(0)}%`;
+    case "gargoyle":
+      return `全場龍減速 ${pw.slowPct.toFixed(1)}%、綠球磁吸大增、開局護盾 +1 且每 ${pw.shieldCd.toFixed(0)} 秒補 1 層（最多 2）`;
+    case "robot":
+      return `每 ${pw.cd} 秒射擊最近龍段 ${pw.mul.toFixed(2)} 倍攻擊；每 5 秒所有技能冷卻 -${pw.refund.toFixed(2)} 秒`;
+    case "owl":
+      return `每 ${pw.cd} 秒俯衝龍頭 ${pw.mul.toFixed(2)} 倍攻擊；暴擊率 +${pw.critPct.toFixed(1)}%、過關星星 +${pw.starPct.toFixed(1)}%、寶箱／精英額外 ★+1`;
+    case "rockGiant":
+      return `每 ${pw.cd} 秒投石密集處：半徑 ${Math.round(pw.radius)} 內每段 ${pw.mul.toFixed(2)} 倍攻擊＋減速 50% 持續 ${pw.slowDur.toFixed(1)} 秒；開局護盾 +1 且每 ${pw.shieldCd.toFixed(0)} 秒補 1 層（最多 2，擋紅球／火球懲罰一次）`;
+  }
+}
+
+/** Menu pet portrait: front view (row 0 of the pet atlas) over a
+ *  role-coloured medallion. Evolution is light, not emoji: stage 1
+ *  starlight diamonds, stage 2 light wings, stage 3 golden halo;
+ *  the sprite also grows slightly per stage. Locked pets are greyed. */
+function PetAvatar({ id, lv, size = 76 }: { id: PetId; lv: number; size?: number }) {
+  const def = PETS[id];
+  const { stage, label } = petStage(Math.max(1, lv));
+  const spriteH = size * (0.84 + stage * 0.05);
+  // Rock giant front frame lives in its own atlas; show the body window
+  // (cell x 0..214 of 314) instead of the whole wide throw cell.
+  const isRock = id === "rockGiant";
+  const spriteW = isRock ? (spriteH * 214) / ROCK_CELL_H : (spriteH * PET_CELL_W) / PET_CELL_H;
+  const unlocked = lv > 0;
+  return (
+    <span
+      className="relative mx-auto flex shrink-0 items-center justify-center"
+      style={{ width: spriteW, height: size }}
+      role="img"
+      aria-label={`${def.name}${unlocked ? ` Lv.${lv} ${label}` : " 未解鎖"}`}
+    >
+      <span
+        className="absolute rounded-full"
+        style={{
+          width: size, height: size,
+          background: `radial-gradient(circle at 50% 38%, ${def.color}44, rgba(0,0,0,0.35) 72%)`,
+          border: `2px solid ${def.color}`,
+          opacity: unlocked ? 1 : 0.55,
+        }}
+      />
+      {stage >= 2 && unlocked && (
+        <>
+          <span
+            className="absolute"
+            style={{
+              left: -4, top: size * 0.16, width: size * 0.62, height: size * 0.34,
+              background: `radial-gradient(ellipse at center, rgba(255,255,255,0.55), ${def.color}44 55%, transparent 72%)`,
+              transform: "rotate(28deg)", borderRadius: "50%",
+            }}
+          />
+          <span
+            className="absolute"
+            style={{
+              right: -4, top: size * 0.16, width: size * 0.62, height: size * 0.34,
+              background: `radial-gradient(ellipse at center, rgba(255,255,255,0.55), ${def.color}44 55%, transparent 72%)`,
+              transform: "rotate(-28deg)", borderRadius: "50%",
+            }}
+          />
+        </>
+      )}
+      <span
+        className="relative"
+        style={{
+          width: spriteW, height: spriteH,
+          backgroundImage: `url(${isRock ? rockGiantUrl : petsUrl})`,
+          backgroundSize: isRock ? "880% 100%" : "600% 600%",
+          backgroundPosition: isRock ? "0% 0%" : `${PET_COL[id] * 20}% 0%`,
+          backgroundRepeat: "no-repeat",
+          opacity: unlocked ? 1 : 0.6,
+          filter: unlocked
+            ? `drop-shadow(0 0 ${4 + stage * 3}px ${def.color}88)`
+            : "grayscale(0.85)",
+        }}
+      />
+      {stage >= 1 && unlocked && (
+        <>
+          <span
+            className="absolute"
+            style={{
+              right: size * 0.08, top: size * 0.06, width: 7, height: 7,
+              background: "#fff7d6", transform: "rotate(45deg)",
+              boxShadow: `0 0 8px 2px ${def.color}`,
+            }}
+          />
+          <span
+            className="absolute"
+            style={{
+              left: size * 0.1, top: size * 0.3, width: 5, height: 5,
+              background: "#fff7d6", transform: "rotate(45deg)",
+              boxShadow: `0 0 7px 2px ${def.color}`,
+            }}
+          />
+        </>
+      )}
+      {stage >= 3 && unlocked && (
+        <span
+          className="absolute"
+          style={{
+            left: "50%", top: -2, width: size * 0.42, height: size * 0.13,
+            transform: "translateX(-50%)", borderRadius: "50%",
+            border: "2.5px solid rgba(253,224,71,0.95)",
+            boxShadow: "0 0 10px 2px rgba(250,204,21,0.65)",
+          }}
+        />
+      )}
+    </span>
+  );
+}
+
 export function App() {
-  // Re-render when a portrait chunk arrives (class-select art).
+  // Re-render when a portrait/pet chunk arrives (menu art).
   useSyncExternalStore(subscribePortraits, () => portraitVersion);
   const [save, setSave] = useState<SaveData>(() => loadLocalSave());
   const [screen, setScreen] = useState<Screen>("home");
@@ -2683,10 +3554,11 @@ export function App() {
   const [paused, setPaused] = useState(false);
   const [result, setResult] = useState<{
     win: boolean; stars: number; kills: number; time: number;
-    firstClear: boolean; demonStage: boolean; bestCombo: number;
+    firstClear: boolean; demonStage: boolean; bestCombo: number; owlStarPct: number;
     damage: DamageRow[]; totalDamage: number;
   } | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
+  const [homeTab, setHomeTab] = useState<"main" | "pets">("main");
   const [warning, setWarning] = useState(false);
   const engineRef = useRef<Engine | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -2729,7 +3601,11 @@ export function App() {
         demonStage = false;
       }
     }
-    engineRef.current = createEngine(s.selectedClass, ch, s.baseAttackLv, demonStage);
+    const petLv = s.equippedPet ? (s.pets[s.equippedPet] ?? 0) : 0;
+    engineRef.current = createEngine(
+      s.selectedClass, ch, s.baseAttackLv, demonStage,
+      s.equippedPet && petLv > 0 ? { id: s.equippedPet, lv: petLv } : null,
+    );
     setWarning(demonStage);
     resultHandledRef.current = false;
     setChapter(ch);
@@ -2793,6 +3669,7 @@ export function App() {
           bonusStars: e.bonusStars, demonStage: e.demonStage,
           skillLv: skillLevels(e), skillMul: skillSetMul(e),
           burstLeft: Math.max(0, e.burstUntil - e.time),
+          orbitLeft: Math.max(0, e.orbitUntil - e.time),
         });
       }
 
@@ -2810,11 +3687,14 @@ export function App() {
         const baseStars = (e.over === "win"
           ? firstClear ? info.firstClearStars : info.replayStars
           : Math.min(6, Math.floor(e.kills / 50))) + e.bonusStars;
-        const stars = e.demonStage ? Math.round(baseStars * 1.5) : baseStars;
+        const owlMul = e.pet?.id === "owl"
+          ? 1 + petPower("owl", e.pet.lv).starPct / 100 : 1;
+        const stars = Math.round(baseStars * (e.demonStage ? 1.5 : 1) * owlMul);
         const damage = damageRows(e);
         setResult({
           win: e.over === "win", stars, kills: e.kills, time: e.time,
           firstClear, demonStage: e.demonStage, bestCombo: e.bestCombo,
+          owlStarPct: e.pet?.id === "owl" ? petPower("owl", e.pet.lv).starPct : 0,
           damage, totalDamage: damage.reduce((sum, r) => sum + r.damage, 0),
         });
         updateSave({
@@ -2975,6 +3855,12 @@ export function App() {
             {(hud?.robotsLeft ?? 0) > 0 && <span>・飛行機器人 {hud?.robotsLeft.toFixed(0)}s</span>}
             {cls.evolves && (
               <span>・{(hud?.swordLv ?? 0) >= 1 ? `劍氣 Lv.${hud?.swordLv}（每發打 3 段）` : "飛劍強化 0/3"}</span>
+            )}
+            {(hud?.orbitLeft ?? 0) > 0 && <span className="font-bold text-sky-300">・御劍護體 {hud?.orbitLeft.toFixed(0)}s</span>}
+            {save.equippedPet && (save.pets[save.equippedPet] ?? 0) > 0 && (
+              <span className="font-bold" style={{ color: PETS[save.equippedPet].color }}>
+                ・{PETS[save.equippedPet].emoji} {PETS[save.equippedPet].name} Lv.{save.pets[save.equippedPet]}
+              </span>
             )}
           </div>
         </div>
@@ -3139,9 +4025,18 @@ export function App() {
                   {cls.evolves && (
                     <>
                       <br />
-                      {e.build.swordLv >= 1 ? `劍氣 Lv.${e.build.swordLv}/3（每發橫掃 3 段${e.build.swordLv >= 3 ? "・已進化大劍氣" : ""}）` : "飛劍強化 0/3（強化一次變劍氣打 3 段）"}
+                      {e.build.swordLv >= 1 ? `劍氣 Lv.${e.build.swordLv}/3（每發橫掃 ${e.build.classTalent ? 5 : 3} 段${e.build.swordLv >= 3 ? "・已進化大劍氣" : ""}）` : "飛劍強化 0/3（強化一次變劍氣打 3 段）"}
                     </>
                   )}
+                  <br />
+                  {e.pet && (
+                    <>
+                      寵物：{PETS[e.pet.id].emoji} {PETS[e.pet.id].name} Lv.{e.pet.lv}（{PETS[e.pet.id].roleLabel}・{petStage(e.pet.lv).label}）— {petEffectText(e.pet.id, e.pet.lv)}
+                      <br />
+                    </>
+                  )}
+                  連攜：{[e.build.critBoom && "暴擊爆炸", e.build.chainLightning && "擊殺閃電", e.build.magnet && "磁吸接球", e.build.dodgeShield && "閃避護盾", e.build.skillRefund && "技能返還", e.build.comboSurge && "連殺狂潮", e.build.lastStand && "背水一戰", e.build.orbFrenzy && "接球狂熱"].filter(Boolean).join("、") || "尚未取得"}
+                  {e.build.classTalent && <><br />職業質變已取得</>}
                 </p>
               )}
               <div className="mt-4 grid gap-2">
@@ -3174,7 +4069,7 @@ export function App() {
               </h2>
               <p className="mt-2 text-sm text-[var(--dim)]">
                 第 {chapter} 章・擊殺 {result.kills}・用時 {Math.floor(result.time / 60)} 分 {Math.floor(result.time % 60)} 秒
-                {result.firstClear ? "・首次通關" : ""}{result.demonStage ? "・惡魔關卡獎勵 x1.5" : ""}・最高 {result.bestCombo} 連殺
+                {result.firstClear ? "・首次通關" : ""}{result.demonStage ? "・惡魔關卡獎勵 x1.5" : ""}{result.owlStarPct > 0 ? `・🦉 貓頭鷹星星 +${result.owlStarPct.toFixed(1)}%` : ""}・最高 {result.bestCombo} 連殺
               </p>
               <p className="mt-2 text-lg font-black text-amber-300">★ +{result.stars}</p>
               <div className="mt-3 text-left" aria-label="招式累計傷害表">
@@ -3204,7 +4099,7 @@ export function App() {
                           />
                         </div>
                         <p className="mt-0.5 text-xs text-[var(--dim)]">
-                          {row.id === "basic" ? "射擊" : row.id === "critBoom" || row.id === "killChain" ? "觸發" : "施放"} {row.casts} 次・擊殺 {row.kills}
+                          {row.id === "basic" ? "射擊" : row.id === "pet" ? "出手" : row.id === "critBoom" || row.id === "killChain" ? "觸發" : "施放"} {row.casts} 次・擊殺 {row.kills}
                           {row.damage <= 0 ? "・本局無傷害" : ""}
                         </p>
                       </div>
@@ -3212,7 +4107,7 @@ export function App() {
                   })}
                 </div>
                 <p className="mt-3 text-[11px] leading-4 text-[var(--dim)]">
-                  多重／貫穿／彈跳／劍氣濺射計入基礎攻擊；持續技能、連鎖與集結爆發計入該技能；標記增傷與爆炸計入標記技能。傷害以實際扣掉的血量＋護盾計算，溢傷不計，各招加總即總傷。
+                  多重／貫穿／彈跳／劍氣濺射計入基礎攻擊；持續技能、連鎖與集結爆發計入該技能；標記增傷與爆炸計入標記技能；寵物傷害獨立一列（花精靈列的是光環增傷份額，石像鬼不打怪、列的是護盾次數，岩石巨人列投石傷害）。傷害以實際扣掉的血量＋護盾計算，溢傷不計，各招加總即總傷。
                 </p>
               </div>
               <div className="mt-5 grid gap-2">
@@ -3258,6 +4153,188 @@ export function App() {
         </button>
       </div>
 
+      <div className="mt-3 grid grid-cols-2 gap-2" role="tablist" aria-label="主畫面分頁">
+        <button
+          type="button" role="tab" aria-selected={homeTab === "main"}
+          onClick={() => setHomeTab("main")}
+          className={`rounded-xl py-2.5 font-black ${homeTab === "main" ? "bg-amber-500 text-black" : "bg-[var(--surface)] text-[var(--dim)]"}`}
+        >
+          ⚔️ 戰鬥
+        </button>
+        <button
+          type="button" role="tab" aria-selected={homeTab === "pets"}
+          onClick={() => setHomeTab("pets")}
+          className={`rounded-xl py-2.5 font-black ${homeTab === "pets" ? "bg-amber-500 text-black" : "bg-[var(--surface)] text-[var(--dim)]"}`}
+        >
+          🐾 寵物{save.equippedPet && (save.pets[save.equippedPet] ?? 0) > 0
+            ? `・${PETS[save.equippedPet].emoji} ${PETS[save.equippedPet].name} Lv.${save.pets[save.equippedPet]}`
+            : ""}
+        </button>
+      </div>
+
+      {homeTab === "pets" ? (
+        <section aria-label="寵物頁">
+          <h1 className="mt-4 text-lg font-black">寵物夥伴（裝備一隻上場）</h1>
+          <p className="mt-1 text-sm leading-6 text-[var(--dim)]">
+            攻擊型自動打怪、Buff 型專心加成、均衡型兩邊都沾。寵物固定站在畫面右下角默默自動出手（不跟隨主角、不擋技能鈕，主角靠近時會淡出讓位），傷害在結算表獨立一列；
+            用星星解鎖與升級（最高 Lv.{PET_MAX_LV}），Lv.4 成長（星光）、Lv.7 進化（光翼）、Lv.10 完全體（光環）外觀光效會變，體型也變大。選單看正面、戰鬥中背面待機，出手時朝龍的方向播攻擊動作。
+          </p>
+          {save.equippedPet && (save.pets[save.equippedPet] ?? 0) > 0 ? (
+            <div className="mt-3 flex items-center gap-3 rounded-2xl bg-[var(--surface)] p-3">
+              <PetAvatar id={save.equippedPet} lv={save.pets[save.equippedPet] ?? 0} size={62} />
+              <div className="min-w-0 flex-1 text-sm">
+                <p className="font-black" style={{ color: PETS[save.equippedPet].color }}>
+                  上場中：{PETS[save.equippedPet].name} Lv.{save.pets[save.equippedPet]}
+                  （{PETS[save.equippedPet].roleLabel}・{petStage(save.pets[save.equippedPet] ?? 1).label}）
+                </p>
+                <p className="text-[var(--dim)]">{petEffectText(save.equippedPet, save.pets[save.equippedPet] ?? 1)}</p>
+              </div>
+              <button
+                type="button"
+                className="shrink-0 rounded-xl bg-black/30 px-3 py-2 font-bold"
+                onClick={() => updateSave({ equippedPet: null })}
+              >
+                卸下
+              </button>
+            </div>
+          ) : (
+            <p className="mt-3 rounded-2xl bg-[var(--surface)] p-3 text-sm text-[var(--dim)]">
+              尚未裝備寵物：解鎖一隻後點「裝備上場」，下一局就會站在右下角幫你打。
+            </p>
+          )}
+          {(["attack", "buff", "balanced"] as const).map((role) => (
+            <div key={role}>
+              <h2 className="mt-5 text-base font-black">
+                {role === "attack" ? "🔥 攻擊型" : role === "buff" ? "🌸 Buff 型" : "⚖️ 均衡型"}
+              </h2>
+              <div className="mt-2 grid gap-2 sm:grid-cols-2">
+                {PET_IDS.filter((id) => PETS[id].role === role).map((id) => {
+                  const def = PETS[id];
+                  const lv = save.pets[id] ?? 0;
+                  const equipped = save.equippedPet === id && lv > 0;
+                  const chapterOk = save.clearedChapter >= def.unlockChapter;
+                  const upCost = petUpgradeCost(lv);
+                  return (
+                    <article
+                      key={id}
+                      className="rounded-2xl border-2 bg-[var(--surface)] p-3"
+                      style={{ borderColor: equipped ? def.color : "var(--border)" }}
+                      aria-label={`寵物 ${def.name}`}
+                    >
+                      <div className="flex items-start gap-3">
+                        <PetAvatar id={id} lv={lv} size={76} />
+                        <div className="min-w-0 flex-1">
+                          <p className="font-black" style={{ color: def.color }}>
+                            {def.name}
+                            <span className="ml-1.5 rounded-md bg-black/40 px-1.5 py-0.5 text-xs font-bold text-[var(--dim)]">
+                              {def.roleLabel}
+                            </span>
+                            {equipped && <span className="ml-1.5 text-xs font-black text-amber-300">上場中</span>}
+                          </p>
+                          <p className="mt-0.5 text-xs leading-5 text-[var(--dim)]">{def.desc}</p>
+                          {lv > 0 ? (
+                            <>
+                              <p className="mt-1 text-sm font-black">
+                                Lv.{lv}・{petStage(lv).label}
+                                {lv < PET_MAX_LV && (
+                                  <span className="ml-1 text-xs font-bold text-[var(--dim)]">
+                                    （Lv.4 成長／Lv.7 進化／Lv.10 完全體）
+                                  </span>
+                                )}
+                              </p>
+                              <div className="mt-1 flex gap-1" aria-label={`${def.name} 等級`}>
+                                {Array.from({ length: PET_MAX_LV }, (_, i) => (
+                                  <span
+                                    key={i}
+                                    className="h-2 w-3.5 rounded-full"
+                                    style={{ background: i < lv ? def.color : "rgba(0,0,0,0.5)" }}
+                                  />
+                                ))}
+                              </div>
+                              <p className="mt-1.5 text-xs leading-5">{petEffectText(id, lv)}</p>
+                              {lv < PET_MAX_LV && (
+                                <p className="text-xs leading-5 text-[var(--dim)]">
+                                  下一級：{petEffectText(id, lv + 1)}
+                                </p>
+                              )}
+                            </>
+                          ) : (
+                            <p className="mt-1 text-xs leading-5 text-[var(--dim)]">
+                              解鎖條件：★ {def.unlockStars}
+                              {def.unlockChapter > 0 && `＋通關 ${def.unlockChapter} 章（目前 ${save.clearedChapter} 章）`}
+                              <br />Lv.1 效果：{petEffectText(id, 1)}
+                            </p>
+                          )}
+                        </div>
+                      </div>
+                      <div className="mt-3 flex gap-2">
+                        {lv === 0 ? (
+                          <button
+                            type="button"
+                            disabled={!chapterOk || save.stars < def.unlockStars}
+                            aria-label={`解鎖寵物 ${def.name}`}
+                            className="flex-1 rounded-xl bg-amber-500 py-2.5 font-black text-black disabled:opacity-40"
+                            onClick={() => {
+                              if (!chapterOk || save.stars < def.unlockStars) return;
+                              updateSave({
+                                stars: save.stars - def.unlockStars,
+                                pets: { ...save.pets, [id]: 1 },
+                                equippedPet: id,
+                              });
+                              if (!save.muted) beep(880, 0.18, "triangle", 0.07, 1320);
+                            }}
+                          >
+                            {!chapterOk
+                              ? `🔒 先通關 ${def.unlockChapter} 章`
+                              : save.stars < def.unlockStars
+                                ? `星星不足（★ ${def.unlockStars}）`
+                                : `解鎖並上場（★ ${def.unlockStars}）`}
+                          </button>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              disabled={equipped}
+                              aria-label={equipped ? `${def.name} 已上場` : `裝備寵物 ${def.name}`}
+                              className="flex-1 rounded-xl bg-amber-500 py-2.5 font-black text-black disabled:opacity-40"
+                              onClick={() => {
+                                updateSave({ equippedPet: id });
+                                if (!save.muted) beep(784, 0.14, "triangle", 0.06, 1175);
+                              }}
+                            >
+                              {equipped ? "上場中" : "裝備上場"}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={upCost === null || save.stars < upCost}
+                              aria-label={`升級寵物 ${def.name}`}
+                              className="flex-1 rounded-xl bg-black/30 py-2.5 font-black disabled:opacity-40"
+                              onClick={() => {
+                                if (upCost === null || save.stars < upCost) return;
+                                updateSave({
+                                  stars: save.stars - upCost,
+                                  pets: { ...save.pets, [id]: lv + 1 },
+                                });
+                                if (!save.muted) beep(988, 0.16, "triangle", 0.06, 1480);
+                              }}
+                            >
+                              {upCost === null ? "已滿級・完全體" : `升級（★ ${upCost}）`}
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
+            </div>
+          ))}
+          <p className="mt-4 text-xs leading-5 text-[var(--dim)]">
+            寵物等級與上場選擇自動存在瀏覽器的 localStorage，舊存檔不受影響。攻擊寵物只打已進場的龍段、傷害是普攻的輔助份額，不會把龍堵在出生點。
+          </p>
+        </section>
+      ) : (
+        <>
       <h1 className="mt-4 text-lg font-black">選職業</h1>
       <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-4">
         {(Object.keys(CLASSES) as ClassId[]).map((id) => {
@@ -3313,6 +4390,16 @@ export function App() {
             <b className="text-red-300">基礎進化</b>：戰鬥中抽到「飛劍強化」一次，飛劍就變寬幅劍氣，每發橫掃 3 段（主目標全傷、另外兩段 15%→22%→30% 傷害），強化越多次橫幅越寬、第三次進化大劍氣；多重一樣分裂成多道劍氣，後期彈跳（上限 3 次、傷害衰減）／加傷害都保留。唯一有基礎進化的職業。
           </p>
         )}
+        <button
+          type="button"
+          onClick={() => setHomeTab("pets")}
+          className="mt-1 block w-full rounded-xl bg-black/30 px-3 py-2 text-left font-bold"
+          aria-label="前往寵物頁"
+        >
+          {save.equippedPet && (save.pets[save.equippedPet] ?? 0) > 0
+            ? <>🐾 寵物上場中：{PETS[save.equippedPet].emoji} {PETS[save.equippedPet].name} Lv.{save.pets[save.equippedPet]}（{PETS[save.equippedPet].roleLabel}）— 點我換寵物／升級</>
+            : <>🐾 還沒帶寵物：攻擊／Buff／均衡共 7 隻，點我去解鎖一隻站右下角幫打</>}
+        </button>
         <p className="text-[var(--dim)]">
           除基本攻擊外技能都有冷卻、不能連放，全部手動按鈕釋放（狙擊槍／閃電鏈自動）；龍血是指數曲線（前期低清得爽、後段跳倍數到數千），普攻後段只剩鋪墊，要靠技能重複疊層（傷害／範圍／冷卻可疊 5 層）與集結質變：集結 3 層技能傷害提升、6 層技能命中減速、9 層技能擊殺返還冷卻、12 層開技能觸發 5 秒集結爆發。留技能等護盾祭司／寶箱龍／惡魔炮擊階段一起開，爆發窗打穿。
         </p>
@@ -3425,7 +4512,8 @@ export function App() {
               <li><b>戰鬥天賦（局內・每局重選）</b>：打死一定數量升等（第一次 6 隻，之後越來越多），戰鬥暫停三選一，可重抽一次。一局約升 13 等。</li>
               <li>通用：多重（2／3／4 發，每發傷害遞減 100%／92%／85%／78%）、貫穿、攻擊 +25%、射速 +18%、暴擊 +12%。</li>
               <li><b>彈跳（後期爽感）</b>：前期天賦池不出現，階段 4 後（或技能集結 6 層／擊殺 150）才稀有進池；上限 3 次，彈跳傷害依序衰減 70%／50%／35%，與貫穿共用每發最多額外命中 3 段，鋼鐵段擋下。後段血厚時負責整頁跳數字清小段，厚血段仍靠技能疊層集結。</li>
-              <li>連攜質變：暴擊爆炸、擊殺連鎖閃電、磁吸接球（接綠球射速 +40%）、閃避護盾（躲紅球／火球得護盾＋怒氣）、技能命中返還冷卻。</li>
+              <li>連攜質變：暴擊爆炸、擊殺連鎖閃電、磁吸接球（接綠球射速 +40%）、閃避護盾（躲紅球／火球得護盾＋怒氣）、技能命中返還冷卻、連殺狂潮（連殺 15+ 攻擊 +15%／射速 +25%）、背水一戰（龍頭逼近防線時全傷害 +35%）、接球狂熱（接綠球技能冷卻 -1.2 秒）。</li>
+              <li>職業質變（每職業一張）：弓箭手獵風連珠（每 6 輪多 2 支側翼箭）、槍手彈藥鏈（每 5 輪多 2 發連射）、劍客劍心通明（劍氣每發橫掃 5 段）、法師元素共鳴（魔法彈命中分裂跳向鄰段 40%）。</li>
               <li>技能疊層與集結：技能傷害／範圍／冷卻可重複抽疊至 5 層；技能總層數計入集結——3 層技能傷害提升、6 層技能命中減速、9 層技能擊殺返還冷卻、12 層開技能觸發集結爆發（5 秒技能傷害 +60%）。後段血厚到普攻打不動，靠疊層集結逆轉；HUD 顯示技能戰力與集結進度。</li>
               <li>技能加強（傷害／範圍／冷卻）必須先取得該技能，之後升等才會出現。除基本攻擊外技能都有冷卻、不能連放，升等可能抽到減少冷卻。</li>
             </ul>
@@ -3436,13 +4524,13 @@ export function App() {
               <li><b>弓箭手</b>：箭雨（冷卻 12 秒，手動，怪物密集區持續降箭）；獵手標記（冷卻 16 秒，手動，標記前 5 段受傷 +50%、死亡爆炸）；大招暴風箭（冷卻 26 秒，腳下聚風、暴風向上貫穿正前方一整條大範圍，點按鈕釋放）。</li>
               <li><b>槍手</b>：基礎單一手槍；手榴彈（冷卻 10 秒，手動，扔向怪物最密集處，單發範圍高傷害）；閃光彈（冷卻 18 秒，手動，範圍暈眩停住 2.5 秒）；狙擊槍（冷卻 9 秒，自動，單一直線高傷害但很細）；大招飛行機器人（冷卻 34 秒，召喚兩台持續機槍掃射約 12 秒）。</li>
               <li><b>女法師</b>：普攻魔法彈；隕石術（冷卻 12 秒，手動，怪物密集區持續降下火球隕石）；冰霜新星（冷卻 16 秒，手動，範圍傷害＋減速 50% 持續 3 秒阻擋推進）；閃電鏈（冷卻 9 秒，自動，連鎖跳向附近 6 段、傷害逐跳衰減）；大招星辰墜落（冷卻 30 秒，轟擊正前方一整條寬幅範圍）。</li>
-              <li><b>修仙劍客</b>：基礎飛劍，抽到「飛劍強化」一次就變寬幅劍氣、每發橫掃 3 段（主目標全傷、另外兩段 15%→22%→30%），強化越多次橫幅越寬、第三次進化大劍氣，多重一樣分裂成多道劍氣（後期彈跳上限 3 次衰減／加傷害保留，唯一基礎進化）；萬劍訣（冷卻 12 秒，手動，持續降下大量飛劍）；劍陣（冷卻 17 秒，手動，持續傷害＋陣內減速 50%）；大招天劍（冷卻 26 秒，腳下起劍陣、天劍向上貫穿整條直線高傷害）。</li>
+              <li><b>修仙劍客</b>：基礎飛劍，抽到「飛劍強化」一次就變寬幅劍氣、每發橫掃 3 段（主目標全傷、另外兩段 15%→22%→30%），強化越多次橫幅越寬、第三次進化大劍氣，多重一樣分裂成多道劍氣（後期彈跳上限 3 次衰減／加傷害保留，唯一基礎進化）；萬劍訣（冷卻 12 秒，手動，天上持續降下大量飛劍）；御劍護體（冷卻 17 秒，手動，3~6 把飛劍環繞自身旋轉、碰到龍段斬擊，強化加劍數／半徑／轉速，跟萬劍訣完全不同）；大招天劍（冷卻 26 秒，腳下聚劍意、天劍向上貫穿整條直線高傷害）。</li>
             </ul>
           </section>
           <section>
             <h3 className="font-black text-[var(--text)]">階段事件（約每 50 秒換一階段）</h3>
             <ul className="list-disc pl-5">
-              <li>疾風龍群⚡：龍速大幅提升、疾風段血較低；鋼鐵護衛🛡：鋼鐵段擋普通攻擊，留技能打；惡魔炮擊😈：火球頻繁，看紅線閃；寶箱龍🎁：限時打爆得三選一＋★3；分裂龍✂：打爆變兩小段加速；護盾祭司✨：給鄰段護盾，先集火祭司。階段擊殺達標另有階段獎勵三選一，連殺有計數。</li>
+              <li>疾風龍群⚡：龍速大幅提升、疾風段血較低；鋼鐵護衛🛡：鋼鐵段擋普通攻擊，留技能打；惡魔炮擊😈：火球頻繁，看紅線閃；寶箱龍🎁：限時打爆得三選一＋★3；分裂龍✂：打爆變兩小段加速；護盾祭司✨：給鄰段護盾，先集火祭司；精英龍王👑：血量 6 倍，打爆得三選一＋★5；詛咒龍段☠：限時打爆全場龍減速 3.5 秒，放著不管詛咒爆發全龍加速 8 秒。階段擊殺達標另有階段獎勵三選一，連殺有計數。</li>
               <li>稀有惡魔關卡：第 4／7／10…章（每 3 章後下一章）50% 出現，先跳 WARNING、地獄背景、全龍惡魔化（鋼鐵除外）、獎勵 x1.5，失敗重打不重骰。</li>
             </ul>
             <h3 className="font-black text-[var(--text)]">特殊龍段</h3>
@@ -3452,11 +4540,22 @@ export function App() {
             </ul>
           </section>
           <section>
+            <h3 className="font-black text-[var(--text)]">寵物夥伴（主畫面「🐾 寵物」頁）</h3>
+            <ul className="list-disc pl-5">
+              <li><b>攻擊型</b>：小火龍（★30，每 2.4 秒噴火燒密集處一圈）、雷鳥（★100＋通關 2 章，每 3 秒閃電連鎖多段）。</li>
+              <li><b>Buff 型</b>：花精靈（★30，光環攻擊＋射速）、石像鬼（★100＋通關 2 章，全場龍減速、綠球磁吸、定期護盾）。</li>
+              <li><b>均衡型</b>：小機器人（★30，常駐射擊＋定期縮短技能冷卻）、貓頭鷹（★80＋通關 1 章，俯衝龍頭＋暴擊與星星加成）、岩石巨人（均衡／坦克型，★120＋通關 3 章，每 3.2 秒投石密集處範圍傷害＋命中減速 50%，開局護盾 +1 且定期補盾擋紅球／火球懲罰一次）。</li>
+              <li>裝備一隻上場，固定站在畫面右下角默默自動出手（不跟隨主角、不擋技能鈕，主角靠近會淡出讓位；戰鬥中背面待機、出手朝龍播攻擊動作）；星星升級至 Lv.10，Lv.4 成長星光／Lv.7 進化光翼／Lv.10 完全體光環。寵物傷害在結算表獨立一列（花精靈列光環增傷份額）。</li>
+            </ul>
+          </section>
+          <section>
             <h3 className="font-black text-[var(--text)]">存檔</h3>
-            <p>星星、基礎天賦、通關章節與所選職業自動存在瀏覽器的 localStorage，重開接續（每台裝置／每個瀏覽器各自一份，清除瀏覽資料會一起清掉）。戰鬥中天賦每局重新選。</p>
+            <p>星星、基礎天賦、通關章節、所選職業與寵物（等級＋上場選擇）自動存在瀏覽器的 localStorage，重開接續（每台裝置／每個瀏覽器各自一份，清除瀏覽資料會一起清掉）。戰鬥中天賦每局重新選。</p>
           </section>
         </div>
       </details>
+        </>
+      )}
       <div className="h-6" />
     </div>
   );
