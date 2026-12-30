@@ -306,8 +306,27 @@ interface Segment {
   /** Chest segment must be burst before this time or it turns normal. */
   chestUntil: number;
 }
+// ------------------------------------------------------- damage meter
+/** Where a point of damage came from, for the end-of-run table.
+ *  Multi / pierce / bounce / sword-qi splash all count as basic;
+ *  sustained zones, chains, robots and the burst window count toward
+ *  the skill that dealt them; synergy procs get their own rows. */
+type DamageSource =
+  | "basic" | "skill2" | "skill3" | "extra" | "ult" | "critBoom" | "killChain";
+interface DamageStat { damage: number; casts: number; kills: number }
+type DamageStats = Record<DamageSource, DamageStat>;
+function freshDamageStats(): DamageStats {
+  const row = (): DamageStat => ({ damage: 0, casts: 0, kills: 0 });
+  return {
+    basic: row(), skill2: row(), skill3: row(), extra: row(),
+    ult: row(), critBoom: row(), killChain: row(),
+  };
+}
+
 interface Projectile {
   x: number; y: number; vx: number; vy: number;
+  /** Damage-meter attribution (robot bullets count as the ult). */
+  source?: DamageSource;
   pierce: number; bounce: number; hit: Set<number>; dead: boolean;
   dmgMul: number;
   /** Bounces already taken; the next hit decays by BOUNCE_DECAY. */
@@ -330,6 +349,8 @@ interface RainDrop {
 interface Zone {
   kind: ClassId; x: number; y: number; radius: number;
   slow?: boolean;
+  /** skill2 zone vs the swordsman's skill3 sword array. */
+  source: DamageSource;
   start: number; until: number; tickAt: number;
   drops: RainDrop[]; dropAt: number;
 }
@@ -408,6 +429,13 @@ interface Engine {
   refundUsed: number;
   refundResetAt: number;
   over: "win" | "lose" | null;
+  /** Per-move cumulative damage / casts / kills for the result table. */
+  dmgStats: DamageStats;
+  /** Dragons whose retreat already hit the s=580 floor during the
+   *  current break: retreat stays off until the break reconnects, so
+   *  the head cannot oscillate around the floor and pin in place
+   *  while middle kills keep the gap open. */
+  retreatDisarmed: Set<number>;
   shake: number;
   lastShotSound: number;
 }
@@ -532,7 +560,8 @@ function createEngine(cls: ClassId, chapter: number, baseAttackLv: number, demon
     bestCombo: 0, shieldCharges: baseAttackLv >= 10 ? 1 : 0, rageUntil: 0,
     catchBuffUntil: 0, bonusStars: 0, skill3ReadyAt: 0, nextId: total,
     burstUntil: 0, refundUsed: 0, refundResetAt: 0,
-    over: null, shake: 0, lastShotSound: 0,
+    over: null, dmgStats: freshDamageStats(), shake: 0, lastShotSound: 0,
+    retreatDisarmed: new Set(),
   };
 }
 
@@ -730,19 +759,35 @@ function triggerPhase(e: Engine, idx: number) {
 
 function damageSegment(
   e: Engine, seg: Segment, rawDmg: number,
-  opts: { skill?: boolean; noChain?: boolean } = {},
+  opts: { skill?: boolean; noChain?: boolean; source?: DamageSource } = {},
 ) {
   if (!seg.alive) return;
+  const source = opts.source ?? "basic";
   let dmg = rawDmg;
   if (opts.skill) {
-    dmg *= 1.75 * skillSetMul(e);
+    dmg *= 1.75 * skillSetMul(e); // 集結 / burst window stay with the skill
     if (skillLevels(e) >= 6) seg.slowUntil = Math.max(seg.slowUntil, e.time + 0.8);
   }
   if (seg.kind === "steel" && !opts.skill) dmg *= 0.25;
-  if (e.time < seg.markedUntil) dmg *= 1.5; // 獵手標記
+  const marked = e.time < seg.markedUntil;
+  if (marked) dmg *= 1.5; // 獵手標記
   const crit = !opts.skill && Math.random() < e.build.critChance;
   if (crit) dmg *= 2;
   const pos = pathPos(seg.s);
+  // Damage meter: count effective damage only (shield absorbed + HP
+  // actually removed, overkill excluded), so the rows sum to the
+  // run's total damage. The hunter-mark amplification (the extra
+  // third of a marked hit) is credited to the mark skill itself;
+  // the rest stays with whatever landed the hit.
+  const recordDamage = (effective: number) => {
+    if (effective <= 0) return;
+    if (marked && source !== "skill3") {
+      e.dmgStats.skill3.damage += effective / 3;
+      e.dmgStats[source].damage += (effective * 2) / 3;
+    } else {
+      e.dmgStats[source].damage += effective;
+    }
+  };
   // Priest shield absorbs first: neighbours are hard to kill until the
   // priest segment itself is burst.
   if (seg.shield > 0) {
@@ -751,9 +796,13 @@ function damageSegment(
     dmg -= absorbed;
     addFloater(e, pos.x, pos.y - 30, `護盾-${fmtNum(absorbed)}`, "#c4b5fd");
     if (dmg <= 0) {
+      recordDamage(absorbed);
       seg.flash = e.time + 0.09;
       return;
     }
+    recordDamage(absorbed + Math.min(dmg, seg.hp));
+  } else {
+    recordDamage(Math.min(dmg, seg.hp));
   }
   seg.hp -= dmg;
   seg.flash = e.time + 0.09;
@@ -775,11 +824,12 @@ function damageSegment(
   }
   // 連攜・暴擊爆炸
   if (crit && e.build.critBoom && !opts.noChain) {
+    e.dmgStats.critBoom.casts += 1;
     burst(e, pos.x, pos.y, "#fde047", 10);
     for (const other of e.segments) {
       if (other === seg || !other.alive) continue;
       if (Math.abs(other.index - seg.index) === 1 && other.dragon === seg.dragon) {
-        damageSegment(e, other, currentAttack(e) * 0.23, { skill: true, noChain: true });
+        damageSegment(e, other, currentAttack(e) * 0.23, { skill: true, noChain: true, source: "critBoom" });
       }
     }
   }
@@ -791,6 +841,7 @@ function damageSegment(
     e.skill3ReadyAt = Math.max(e.time, e.skill3ReadyAt - 0.5);
   }
   e.kills += 1;
+  e.dmgStats[source].kills += 1;
   e.killsIntoLv += 1;
   // 連殺
   e.combo = e.time < e.comboUntil ? e.combo + 1 : 1;
@@ -850,7 +901,7 @@ function damageSegment(
     for (const other of [...e.segments]) {
       if (other === seg || !other.alive || other.dragon !== seg.dragon) continue;
       if (Math.abs(other.index - seg.index) <= 2) {
-        damageSegment(e, other, currentAttack(e) * 0.45, { skill: true, noChain: true });
+        damageSegment(e, other, currentAttack(e) * 0.45, { skill: true, noChain: true, source: "skill3" });
       }
     }
   }
@@ -862,9 +913,10 @@ function damageSegment(
       .filter((t) => t.d < 210)
       .sort((a, b) => a.d - b.d)
       .slice(0, 3);
+    if (targets.length > 0) e.dmgStats.killChain.casts += 1;
     for (const t of targets) {
       burst(e, pathPos(t.o.s).x, pathPos(t.o.s).y, "#fde047", 6);
-      damageSegment(e, t.o, currentAttack(e) * 0.34, { skill: true, noChain: true });
+      damageSegment(e, t.o, currentAttack(e) * 0.34, { skill: true, noChain: true, source: "killChain" });
     }
     if (targets.length > 0) addFloater(e, pos.x, pos.y - 40, "連鎖閃電！", "#fde047");
   }
@@ -905,6 +957,7 @@ function castSkill2(e: Engine, muted: boolean) {
       start: e.time, hitDone: false,
     });
     e.skill2ReadyAt = e.time + cls.skill2.cooldown * Math.pow(0.82, e.build.skill2CdLv);
+    e.dmgStats.skill2.casts += 1;
     addFloater(e, pt.x, pt.y - 52, cls.skill2.name, cls.color, true);
     if (!muted) beep(300, 0.15, "triangle", 0.05, 140);
     return;
@@ -913,7 +966,7 @@ function castSkill2(e: Engine, muted: boolean) {
   if (!pt) return;
   const areaLv = e.build.skill2AreaLv;
   e.zones.push({
-    kind: e.cls, x: pt.x, y: pt.y,
+    kind: e.cls, x: pt.x, y: pt.y, source: "skill2",
     radius: 88 + areaLv * 15,
     start: e.time,
     until: e.time + 3 + areaLv * 0.7,
@@ -924,6 +977,7 @@ function castSkill2(e: Engine, muted: boolean) {
     dropAt: e.time - 0.3,
   });
   e.skill2ReadyAt = e.time + cls.skill2.cooldown * Math.pow(0.82, e.build.skill2CdLv);
+  e.dmgStats.skill2.casts += 1;
   addFloater(e, pt.x, pt.y - 52, cls.skill2.name, cls.color, true);
   if (!muted) beep(660, 0.22, "sawtooth", 0.06, 90);
 }
@@ -940,6 +994,7 @@ function castUlt(e: Engine, muted: boolean): boolean {
     // volley, so bullets only leave once the firing frames show.
     e.robotFireAt = e.time + 0.26;
     e.ultReadyAt = e.time + cls.ult.cooldown * Math.pow(0.8, e.build.ultCdLv);
+    e.dmgStats.ult.casts += 1;
     addFloater(e, e.heroX, HERO_Y - 140, cls.ult.name, "#fde047", true);
     if (!muted) beep(520, 0.3, "square", 0.06, 880);
     return true;
@@ -954,6 +1009,7 @@ function castUlt(e: Engine, muted: boolean): boolean {
   // 貫穿天際 / 劍光貫穿) appears, so what you see is when it hits.
   e.ultAnim = { cls: e.cls, x: e.heroX, width, dmg, start: e.time, hitDone: false };
   e.ultReadyAt = e.time + cls.ult.cooldown * Math.pow(0.8, e.build.ultCdLv);
+  e.dmgStats.ult.casts += 1;
   addFloater(e, e.heroX, HERO_Y - 120, cls.ult.name, "#fde047", true);
   if (!muted) beep(e.cls === "swordsman" ? 392 : e.cls === "mage" ? 523 : 330, 0.45, "sawtooth", 0.07, 1568);
   return true;
@@ -981,6 +1037,7 @@ function tryCastSkill3(e: Engine, muted: boolean): boolean {
     const front = e.segments.filter((seg) => seg.alive && seg.s > 0 && seg.s < PATH_LEN).slice(0, 5);
     if (front.length === 0) { e.skill3ReadyAt = e.time; return false; }
     for (const seg of front) seg.markedUntil = e.time + 6 + lv * 1.5;
+    e.dmgStats.skill3.casts += 1;
     if (!muted) beep(1175, 0.18, "triangle", 0.07, 1568);
     return true;
   }
@@ -989,6 +1046,7 @@ function tryCastSkill3(e: Engine, muted: boolean): boolean {
   if (e.cls === "gunner") {
     // 閃光彈: stuns a whole cluster still — buy time / break the chain.
     const radius = 95 + lv * 20;
+    e.dmgStats.skill3.casts += 1;
     burst(e, pt.x, pt.y, "#ffffff", 36);
     e.shake = Math.max(e.shake, 0.18);
     if (!muted) beep(1568, 0.25, "sine", 0.09, 2093);
@@ -997,7 +1055,7 @@ function tryCastSkill3(e: Engine, muted: boolean): boolean {
       const pos = pathPos(seg.s);
       if (Math.hypot(pos.x - pt.x, pos.y - pt.y) <= radius + SEG_R) {
         seg.stunUntil = e.time + 2.5 + lv * 0.5;
-        damageSegment(e, seg, currentAttack(e) * 1.2 * power, { skill: true });
+        damageSegment(e, seg, currentAttack(e) * 1.2 * power, { skill: true, source: "skill3" });
       }
     }
     return true;
@@ -1006,6 +1064,7 @@ function tryCastSkill3(e: Engine, muted: boolean): boolean {
     // 冰霜新星: cluster damage + 50% slow for 3s — buys time / blocks
     // the push while the meteor zone and chain lightning work.
     const radius = 105 + lv * 16;
+    e.dmgStats.skill3.casts += 1;
     burst(e, pt.x, pt.y, "#a5f3fc", 36);
     burst(e, pt.x, pt.y, "#e0f2fe", 18);
     e.shake = Math.max(e.shake, 0.14);
@@ -1015,14 +1074,15 @@ function tryCastSkill3(e: Engine, muted: boolean): boolean {
       const pos = pathPos(seg.s);
       if (Math.hypot(pos.x - pt.x, pos.y - pt.y) <= radius + SEG_R) {
         seg.slowUntil = Math.max(seg.slowUntil, e.time + 3 + lv * 0.6);
-        damageSegment(e, seg, currentAttack(e) * 1.5 * power, { skill: true });
+        damageSegment(e, seg, currentAttack(e) * 1.5 * power, { skill: true, source: "skill3" });
       }
     }
     return true;
   }
   // 劍陣: sustained damage + 50% slow inside the array.
+  e.dmgStats.skill3.casts += 1;
   e.zones.push({
-    kind: "swordsman", x: pt.x, y: pt.y, radius: 92 + lv * 14, slow: true,
+    kind: "swordsman", x: pt.x, y: pt.y, radius: 92 + lv * 14, slow: true, source: "skill3",
     start: e.time, until: e.time + 4 + lv * 0.6, tickAt: e.time,
     drops: [], dropAt: e.time - 0.3,
   });
@@ -1090,15 +1150,37 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
   const dragonSpeed = (info.speed + 0.9 * (e.battleLv - 1))
     * (e.phaseName === "疾風龍群" ? 1.28 : 1)
     * (e.demonStage ? 1.08 : 1);
+  // Retreat floor latch: retreat stops at head s=580 so a dragon
+  // always threatens past the first turn — but toggling retreat at
+  // that exact point pinned the head there whenever middle kills
+  // (bounce / multi / chain) kept the break open: advance past 580,
+  // retreat straight back, forever. Once the floor is hit during a
+  // break, retreat stays disarmed for that dragon until the break
+  // reconnects; the rear part hurries to close the gap meanwhile.
+  for (const d of [...e.retreatDisarmed]) {
+    if (!retreatBefore.has(d)) e.retreatDisarmed.delete(d);
+  }
+  for (const d of retreatBefore.keys()) {
+    if ((dragonHeadS.get(d) ?? 0) <= 580) e.retreatDisarmed.add(d);
+  }
   for (const seg of alive) {
     const slowed = e.time < seg.stunUntil ? 0 : e.time < seg.slowUntil ? 0.5 : 1;
     const retreatIdx = retreatBefore.get(seg.dragon);
     if (
       retreatIdx !== undefined &&
       seg.index <= retreatIdx &&
-      (dragonHeadS.get(seg.dragon) ?? 0) > 580
+      (dragonHeadS.get(seg.dragon) ?? 0) > 580 &&
+      !e.retreatDisarmed.has(seg.dragon)
     ) {
       if (e.time >= seg.stunUntil) seg.s -= 62 * dt;
+    } else if (
+      retreatIdx !== undefined &&
+      seg.index > retreatIdx &&
+      e.retreatDisarmed.has(seg.dragon)
+    ) {
+      // Rear part catches up so the dragon reconnects (and retreat
+      // re-arms for the next break) instead of trailing forever.
+      seg.s += (dragonSpeed + 46) * slowed * dt;
     } else {
       seg.s += dragonSpeed * slowed * dt;
     }
@@ -1235,6 +1317,7 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
       const rate = cls.fireRate * e.build.fireRateMul * (e.time < e.catchBuffUntil ? 1.4 : 1);
       e.fireTimer = 1 / rate;
       e.fireAnim = 1;
+      e.dmgStats.basic.casts += 1; // one volley, however many projectiles
       const n = e.build.projectiles;
       // Multi-shot splits sword-qi into separate crescents too; a wider
       // fan keeps the wide crescents visibly apart instead of stacked.
@@ -1287,7 +1370,9 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
     // a thick segment the way full-damage homing did.
     const decay = p.bounced === 0 ? 1 : (BOUNCE_DECAY[p.bounced - 1] ?? 0.35);
     const hitDmg = basicDamage(e) * p.dmgMul * decay;
-    damageSegment(e, target, hitDmg);
+    // Multi / pierce / bounce / sword-qi splash: all basic attack.
+    // Robot bullets carry source "ult" so they land on the ult row.
+    damageSegment(e, target, hitDmg, { source: p.source ?? "basic" });
     if (e.cls === "swordsman" && e.build.swordLv >= 1) {
       // Sword-qi sweep (from the first enhancement): the wide crescent
       // also cuts the two nearest other segments, so one shot always
@@ -1305,7 +1390,7 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
         .slice(0, SWORD_QI_SPLASH_TARGETS);
       for (const o of others) {
         p.hit.add(o.seg.id);
-        damageSegment(e, o.seg, hitDmg * (SWORD_QI_SPLASH_MUL[e.build.swordLv] ?? 0.2));
+        damageSegment(e, o.seg, hitDmg * (SWORD_QI_SPLASH_MUL[e.build.swordLv] ?? 0.2), { source: "basic" });
       }
       burst(e, tp.x, tp.y, "#f87171", 6);
     }
@@ -1358,6 +1443,7 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
     const front = e.segments.find((seg) => seg.alive && seg.s > 0 && seg.s < PATH_LEN);
     if (front) {
       e.sniperReadyAt = e.time + 9 * Math.pow(0.8, e.build.sniperCdLv);
+      e.dmgStats.extra.casts += 1;
       const pts: Array<{ x: number; y: number }> = [{ x: e.heroX, y: HERO_Y - 84 }];
       const hitIds = new Set<number>();
       let cur: Segment | null = front;
@@ -1369,7 +1455,7 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
         damageSegment(
           e, cur,
           atk * 2.6 * Math.pow(1.5, e.build.sniperDmgLv) * Math.pow(0.85, jump),
-          { skill: true },
+          { skill: true, source: "extra" },
         );
         let next: Segment | null = null;
         let nd = 175;
@@ -1399,6 +1485,7 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
       const pt = pathPos(front.s);
       e.sniperAnim = { x: pt.x, y: pt.y, start: e.time, hitDone: false };
       e.sniperReadyAt = e.time + 9 * Math.pow(0.8, e.build.sniperCdLv);
+      e.dmgStats.extra.casts += 1;
     }
   }
   if (e.sniperAnim) {
@@ -1412,7 +1499,7 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
         if (!seg.alive || seg.s <= 0) continue;
         const pos = pathPos(seg.s);
         if (Math.abs(pos.x - anim.x) <= 15 && pos.y < HERO_Y) {
-          damageSegment(e, seg, dmg, { skill: true });
+          damageSegment(e, seg, dmg, { skill: true, source: "extra" });
         }
       }
     }
@@ -1441,6 +1528,7 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
           x: rx + dir * 34, y: ry + 4,
           vx: Math.cos(ang) * 640, vy: Math.sin(ang) * 640,
           pierce: 0, bounce: 0, hit: new Set(), dead: false, bounced: 0, extraLeft: 0,
+          source: "ult",
           dmgMul: 0.42 * Math.pow(1.7, e.build.ultDmgLv), // robot bullets scaled with HP raise
         });
       }
@@ -1466,7 +1554,7 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
         if (!seg.alive || seg.s <= 0) continue;
         const pos = pathPos(seg.s);
         if (Math.hypot(pos.x - g.tx, pos.y - g.ty) <= g.radius + SEG_R) {
-          damageSegment(e, seg, dmg, { skill: true });
+          damageSegment(e, seg, dmg, { skill: true, source: "skill2" });
         }
       }
     }
@@ -1490,7 +1578,7 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
         const pos = pathPos(seg.s);
         if (Math.hypot(pos.x - zone.x, pos.y - zone.y) <= zone.radius + SEG_R) {
           if (zone.slow) seg.slowUntil = Math.max(seg.slowUntil, e.time + 0.6);
-          damageSegment(e, seg, atk * mul * skillMul * (zone.slow ? Math.pow(1.4, e.build.skill3Lv) : 1), { skill: true });
+          damageSegment(e, seg, atk * mul * skillMul * (zone.slow ? Math.pow(1.4, e.build.skill3Lv) : 1), { skill: true, source: zone.source });
         }
       }
     }
@@ -1549,7 +1637,7 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
         const pos = pathPos(seg.s);
         if (Math.abs(pos.x - anim.x) <= anim.width / 2 + SEG_R && pos.y < HERO_Y) {
           burst(e, pos.x, pos.y, anim.cls === "swordsman" ? "#fde68a" : anim.cls === "mage" ? "#c4b5fd" : "#6ee7b7", 6);
-          damageSegment(e, seg, anim.dmg, { skill: true });
+          damageSegment(e, seg, anim.dmg, { skill: true, source: "ult" });
         }
       }
     }
@@ -2547,6 +2635,42 @@ interface HudState {
   skillLv: number; skillMul: number; burstLeft: number;
 }
 
+/** One row of the end-of-run damage table. */
+interface DamageRow {
+  id: DamageSource; label: string; color: string;
+  damage: number; casts: number; kills: number;
+}
+/** Rows for the result table: basic attack always, then every skill /
+ *  ult the player actually acquired this run (even at 0 damage, so a
+ *  dead pick is visible), plus synergy procs they own. Sorted by
+ *  damage; the rows sum to the run total by construction. */
+function damageRows(e: Engine): DamageRow[] {
+  const cls = CLASSES[e.cls];
+  const b = e.build;
+  const defs: Array<{ id: DamageSource; label: string; color: string; show: boolean }> = [
+    {
+      id: "basic",
+      label: `基礎攻擊・${e.cls === "swordsman" && b.swordLv >= 1 ? "劍氣" : cls.projectile}`,
+      color: cls.color, show: true,
+    },
+    { id: "skill2", label: cls.skill2.name, color: "#34d399", show: b.hasSkill2 },
+    { id: "skill3", label: cls.skill3.name, color: "#38bdf8", show: b.hasSkill3 },
+    {
+      id: "extra", label: cls.extraSkill?.name ?? "狙擊槍",
+      color: "#fbbf24", show: Boolean(cls.extraSkill) && b.hasSniper,
+    },
+    { id: "ult", label: `大招・${cls.ult.name}`, color: "#f87171", show: b.hasUlt },
+    { id: "critBoom", label: "連攜・暴擊爆炸", color: "#fde047", show: b.critBoom },
+    { id: "killChain", label: "連攜・擊殺閃電", color: "#facc15", show: b.chainLightning },
+  ];
+  return defs
+    .filter((d) => d.show)
+    .map((d) => ({
+      id: d.id, label: d.label, color: d.color, ...e.dmgStats[d.id],
+    }))
+    .sort((a, b2) => b2.damage - a.damage);
+}
+
 export function App() {
   // Re-render when a portrait chunk arrives (class-select art).
   useSyncExternalStore(subscribePortraits, () => portraitVersion);
@@ -2557,7 +2681,11 @@ export function App() {
   const [cards, setCards] = useState<TalentCard[] | null>(null);
   const [rerolls, setRerolls] = useState(1);
   const [paused, setPaused] = useState(false);
-  const [result, setResult] = useState<{ win: boolean; stars: number; kills: number; time: number; firstClear: boolean; demonStage: boolean; bestCombo: number } | null>(null);
+  const [result, setResult] = useState<{
+    win: boolean; stars: number; kills: number; time: number;
+    firstClear: boolean; demonStage: boolean; bestCombo: number;
+    damage: DamageRow[]; totalDamage: number;
+  } | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
   const [warning, setWarning] = useState(false);
   const engineRef = useRef<Engine | null>(null);
@@ -2579,7 +2707,6 @@ export function App() {
       return next;
     });
   }, []);
-
 
   const cls = CLASSES[save.selectedClass];
   const maxChapter = save.clearedChapter + 1;
@@ -2684,7 +2811,12 @@ export function App() {
           ? firstClear ? info.firstClearStars : info.replayStars
           : Math.min(6, Math.floor(e.kills / 50))) + e.bonusStars;
         const stars = e.demonStage ? Math.round(baseStars * 1.5) : baseStars;
-        setResult({ win: e.over === "win", stars, kills: e.kills, time: e.time, firstClear, demonStage: e.demonStage, bestCombo: e.bestCombo });
+        const damage = damageRows(e);
+        setResult({
+          win: e.over === "win", stars, kills: e.kills, time: e.time,
+          firstClear, demonStage: e.demonStage, bestCombo: e.bestCombo,
+          damage, totalDamage: damage.reduce((sum, r) => sum + r.damage, 0),
+        });
         updateSave({
           stars: saveRef.current.stars + stars,
           clearedChapter: e.over === "win"
@@ -3036,7 +3168,7 @@ export function App() {
 
         {result && (
           <div className="fixed inset-0 z-20 flex items-center justify-center bg-black/70 p-4" role="dialog" aria-label="戰鬥結果">
-            <div className="w-full max-w-[360px] rounded-3xl bg-[var(--surface)] p-6 text-center">
+            <div className="max-h-[94dvh] w-full max-w-[420px] overflow-y-auto rounded-3xl bg-[var(--surface)] p-4 text-center">
               <h2 className={`text-3xl font-black ${result.win ? "text-amber-300" : "text-red-400"}`}>
                 {result.win ? "勝利！" : "防線被突破"}
               </h2>
@@ -3044,7 +3176,45 @@ export function App() {
                 第 {chapter} 章・擊殺 {result.kills}・用時 {Math.floor(result.time / 60)} 分 {Math.floor(result.time % 60)} 秒
                 {result.firstClear ? "・首次通關" : ""}{result.demonStage ? "・惡魔關卡獎勵 x1.5" : ""}・最高 {result.bestCombo} 連殺
               </p>
-              <p className="mt-3 text-xl font-black text-amber-300">★ +{result.stars}</p>
+              <p className="mt-2 text-lg font-black text-amber-300">★ +{result.stars}</p>
+              <div className="mt-3 text-left" aria-label="招式累計傷害表">
+                <div className="flex items-baseline justify-between">
+                  <h3 className="text-base font-black">招式累計傷害</h3>
+                  <span className="text-sm font-bold text-[var(--dim)]">
+                    總傷 {fmtNum(result.totalDamage)}
+                  </span>
+                </div>
+                <div className="mt-2 grid gap-2">
+                  {result.damage.map((row) => {
+                    const pct = result.totalDamage > 0
+                      ? (row.damage / result.totalDamage) * 100 : 0;
+                    return (
+                      <div key={row.id}>
+                        <div className="flex items-baseline gap-2 text-sm">
+                          <span className="font-black" style={{ color: row.color }}>{row.label}</span>
+                          <span className="ml-auto font-black tabular-nums">{fmtNum(row.damage)}</span>
+                          <span className="w-12 text-right font-bold tabular-nums text-[var(--dim)]">
+                            {pct >= 0.1 || pct === 0 ? `${pct.toFixed(1)}%` : "<0.1%"}
+                          </span>
+                        </div>
+                        <div className="mt-1 h-2 overflow-hidden rounded-full bg-black/50" aria-hidden="true">
+                          <div
+                            className="h-full rounded-full"
+                            style={{ width: `${Math.max(pct, row.damage > 0 ? 1.5 : 0)}%`, background: row.color }}
+                          />
+                        </div>
+                        <p className="mt-0.5 text-xs text-[var(--dim)]">
+                          {row.id === "basic" ? "射擊" : row.id === "critBoom" || row.id === "killChain" ? "觸發" : "施放"} {row.casts} 次・擊殺 {row.kills}
+                          {row.damage <= 0 ? "・本局無傷害" : ""}
+                        </p>
+                      </div>
+                    );
+                  })}
+                </div>
+                <p className="mt-3 text-[11px] leading-4 text-[var(--dim)]">
+                  多重／貫穿／彈跳／劍氣濺射計入基礎攻擊；持續技能、連鎖與集結爆發計入該技能；標記增傷與爆炸計入標記技能。傷害以實際扣掉的血量＋護盾計算，溢傷不計，各招加總即總傷。
+                </p>
+              </div>
               <div className="mt-5 grid gap-2">
                 {result.win && (
                   <button type="button" className="rounded-xl bg-amber-500 py-3 font-black text-black" onClick={() => startBattle(chapter + 1)}>
