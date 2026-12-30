@@ -21,8 +21,10 @@ import {
   segmentHp,
   type BattleBuild,
   type ClassId,
+  type ClassInfo,
   type PetId,
   type TalentCard,
+  type TalentRarity,
 } from "./game";
 // Art/audio live in src/assets/*.ts as base64 data URLs, one file per
 // asset, loaded with dynamic import() below so the bundler splits each
@@ -315,6 +317,27 @@ function dragonColorIdx(seg: Segment): number {
 }
 
 // ------------------------------------------------------------------- path
+/** Talent-card rarity colours — colour only, no tier text on cards.
+ *  Dark gold = rarest （大招取得／質變／多重／技能傷害疊層）, blue =
+ *  skill acquisition/upgrades + synergies, green = plain stats. */
+const RARITY_STYLE: Record<TalentRarity, { card: string; chip: string; title: string }> = {
+  gold: {
+    card: "border-[#a97e1c] bg-gradient-to-br from-[#4a3608] via-[#2e2307] to-[var(--surface)] shadow-[0_0_18px_rgba(201,150,39,0.45)]",
+    chip: "bg-[#6b5210] text-[#ffe9a8]",
+    title: "text-amber-200",
+  },
+  blue: {
+    card: "border-blue-500/80 bg-gradient-to-br from-blue-700/35 to-[var(--surface)] shadow-[0_0_12px_rgba(59,130,246,0.35)]",
+    chip: "bg-blue-900 text-blue-200",
+    title: "text-blue-100",
+  },
+  green: {
+    card: "border-emerald-600/70 bg-gradient-to-br from-emerald-700/25 to-[var(--surface)] shadow-[0_0_8px_rgba(16,185,129,0.25)]",
+    chip: "bg-emerald-900 text-emerald-200",
+    title: "text-emerald-50",
+  },
+};
+
 const W = 420;
 const H = 640;
 const HERO_Y = 566;
@@ -438,6 +461,10 @@ interface Projectile {
   source?: DamageSource;
   /** Pet projectile: own hit radius + draw, never sword-qi splash. */
   petShot?: boolean;
+  /** Gunner robot bullets: on impact, segments within this radius of
+   *  the target take the same damage (small AoE, single-hit damage
+   *  unchanged) — the ult was all tickle spread over 12s. */
+  splashRadius?: number;
   pierce: number; bounce: number; hit: Set<number>; dead: boolean;
   dmgMul: number;
   /** Bounces already taken; the next hit decays by BOUNCE_DECAY. */
@@ -460,7 +487,7 @@ interface RainDrop {
 interface Zone {
   kind: ClassId; x: number; y: number; radius: number;
   slow?: boolean;
-  /** Sustained skill2 zone (the swordsman's skill3 is orbiting swords, not a zone). */
+  /** Sustained skill2 zone (the swordsman's skill3 is a roaming sword array, not a zone). */
   source: DamageSource;
   start: number; until: number; tickAt: number;
   drops: RainDrop[]; dropAt: number;
@@ -539,10 +566,11 @@ interface Engine {
   skill3ReadyAt: number;
   nextId: number;
   burstUntil: number;
-  /** 御劍護體： orbiting swords around the hero until this time. */
-  orbitUntil: number;
-  orbitAngle: number;
-  orbitHitAt: Map<number, number>;
+  /** 御劍劍陣： a formation of flying swords roaming the whole field
+   *  diagonally, bouncing off walls irregularly; it dissipates on the
+   *  third wall contact. Never orbits the hero. */
+  swordArray: { x: number; y: number; vx: number; vy: number; angle: number; wallHits: number } | null;
+  swordArrayHitAt: Map<number, number>;
   /** Volley counter for per-class qualitative talents. */
   volleyCount: number;
   /** Curse expiry: all dragons hastened until this time. */
@@ -708,7 +736,7 @@ function createEngine(
       + (pet?.id === "gargoyle" || pet?.id === "rockGiant" ? 1 : 0),
     rageUntil: 0,
     catchBuffUntil: 0, bonusStars: 0, skill3ReadyAt: 0, nextId: total,
-    burstUntil: 0, orbitUntil: 0, orbitAngle: 0, orbitHitAt: new Map(),
+    burstUntil: 0, swordArray: null, swordArrayHitAt: new Map(),
     volleyCount: 0, curseHasteUntil: 0, refundUsed: 0, refundResetAt: 0,
     over: null, dmgStats: freshDamageStats(), shake: 0, lastShotSound: 0,
     retreatDisarmed: new Set(),
@@ -1137,7 +1165,7 @@ function damageSegment(
     for (const other of [...e.segments]) {
       if (other === seg || !other.alive || other.dragon !== seg.dragon) continue;
       if (Math.abs(other.index - seg.index) <= 2) {
-        damageSegment(e, other, currentAttack(e) * 0.45, { skill: true, noChain: true, source: "skill3" });
+        damageSegment(e, other, currentAttack(e) * 0.6, { skill: true, noChain: true, source: "skill3" });
       }
     }
   }
@@ -1235,9 +1263,9 @@ function castUlt(e: Engine, muted: boolean): boolean {
     if (!muted) beep(520, 0.3, "square", 0.06, 880);
     return true;
   }
-  const baseWidth = e.cls === "swordsman" ? 110 : e.cls === "mage" ? 240 : 94;
+  const baseWidth = e.cls === "swordsman" ? 110 : e.cls === "mage" ? 240 : 100;
   const width = baseWidth * Math.pow(1.35, e.build.ultWidthLv);
-  const baseMul = e.cls === "swordsman" ? 13 : e.cls === "mage" ? 6.5 : 12;
+  const baseMul = e.cls === "swordsman" ? 13 : e.cls === "mage" ? 6.5 : 13.5; // archer ult buffed 12->13.5
   const dmg = currentAttack(e) * baseMul * Math.pow(1.7, e.build.ultDmgLv);
   // Launch the 8-frame sheet animation from the cast position; it
   // charges at the hero's feet, then travels vertically upward. The
@@ -1269,8 +1297,8 @@ function tryCastSkill3(e: Engine, muted: boolean): boolean {
   e.skill3ReadyAt = e.time + cls.skill3.cooldown * Math.pow(0.85, lv);
   addFloater(e, e.heroX, HERO_Y - 130, cls.skill3.name, cls.color, true);
   if (e.cls === "archer") {
-    // 獵手標記: front five segments take +50% and explode on death.
-    const front = e.segments.filter((seg) => seg.alive && seg.s > 0 && seg.s < PATH_LEN).slice(0, 5);
+    // 獵手標記: front six segments take +50% and explode on death.
+    const front = e.segments.filter((seg) => seg.alive && seg.s > 0 && seg.s < PATH_LEN).slice(0, 6);
     if (front.length === 0) { e.skill3ReadyAt = e.time; return false; }
     for (const seg of front) seg.markedUntil = e.time + 6 + lv * 1.5;
     e.dmgStats.skill3.casts += 1;
@@ -1278,12 +1306,26 @@ function tryCastSkill3(e: Engine, muted: boolean): boolean {
     return true;
   }
   if (e.cls === "swordsman") {
-    // 御劍護體: flying swords orbit the hero and slash whatever dragon
-    // segment they touch — nothing like 萬劍訣's swords raining from
-    // the sky. Enhancements add swords (3->6), radius, spin and time.
+    // 御劍劍陣: the swords form an array and fly off into the field on
+    // a random diagonal, bouncing irregularly off the walls and
+    // dissipating on the third wall contact — it never circles the
+    // hero (that was useless until the snake reached the bottom).
+    // Enhancements add swords (3->6), array size, speed and damage;
+    // the three-wall limit never changes.
     e.dmgStats.skill3.casts += 1;
-    e.orbitUntil = e.time + 5 + lv * 0.8;
-    burst(e, e.heroX, HERO_Y - 48, "#7dd3fc", 22);
+    const { radius, speed } = swordArrayParams(e);
+    const dir = Math.random() < 0.5 ? -1 : 1;
+    const ang = -Math.PI / 2 + dir * (0.55 + Math.random() * 0.5);
+    e.swordArray = {
+      x: Math.min(W - radius - 8, Math.max(radius + 8, e.heroX)),
+      y: HERO_Y - 130,
+      vx: Math.cos(ang) * speed,
+      vy: Math.sin(ang) * speed,
+      angle: 0,
+      wallHits: 0,
+    };
+    e.swordArrayHitAt.clear();
+    burst(e, e.swordArray.x, e.swordArray.y, "#7dd3fc", 22);
     if (!muted) beep(1047, 0.25, "sawtooth", 0.06, 1568);
     return true;
   }
@@ -1301,7 +1343,7 @@ function tryCastSkill3(e: Engine, muted: boolean): boolean {
       const pos = pathPos(seg.s);
       if (Math.hypot(pos.x - pt.x, pos.y - pt.y) <= radius + SEG_R) {
         seg.stunUntil = e.time + 2.5 + lv * 0.5;
-        damageSegment(e, seg, currentAttack(e) * 1.2 * power, { skill: true, source: "skill3" });
+        damageSegment(e, seg, currentAttack(e) * 1.6 * power, { skill: true, source: "skill3" }); // flashbang damage buffed (stun unchanged)
       }
     }
     return true;
@@ -1320,7 +1362,7 @@ function tryCastSkill3(e: Engine, muted: boolean): boolean {
       const pos = pathPos(seg.s);
       if (Math.hypot(pos.x - pt.x, pos.y - pt.y) <= radius + SEG_R) {
         seg.slowUntil = Math.max(seg.slowUntil, e.time + 3 + lv * 0.6);
-        damageSegment(e, seg, currentAttack(e) * 1.5 * power, { skill: true, source: "skill3" });
+        damageSegment(e, seg, currentAttack(e) * 1.8 * power, { skill: true, source: "skill3" }); // frost nova buffed (slow unchanged)
       }
     }
     return true;
@@ -1328,14 +1370,16 @@ function tryCastSkill3(e: Engine, muted: boolean): boolean {
   return true;
 }
 
-/** 御劍護體 parameters by enhancement level: 3->6 swords, wider ring,
- *  faster spin. Shared by the step (slash checks) and the draw. */
-function orbitParams(e: Engine): { count: number; radius: number; spin: number } {
+/** 御劍劍陣 parameters by enhancement level: 3->6 swords, a wider
+ *  formation, faster travel and spin. The wall-contact limit is
+ *  always three, whatever the level. Shared by cast, step and draw. */
+function swordArrayParams(e: Engine): { count: number; radius: number; spin: number; speed: number } {
   const lv = e.build.skill3Lv;
   return {
     count: Math.min(6, 3 + Math.ceil(lv * 0.75)),
-    radius: 96 + lv * 12,
-    spin: 2.6 + lv * 0.45,
+    radius: 54 + lv * 5,
+    spin: 3.2 + lv * 0.4,
+    speed: 275 + lv * 28,
   };
 }
 
@@ -1674,6 +1718,21 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
     // Multi / pierce / bounce / sword-qi splash: all basic attack.
     // Robot bullets carry source "ult" so they land on the ult row.
     damageSegment(e, target, hitDmg, { source: p.source ?? "basic" });
+    if (p.splashRadius) {
+      // Robot bullet splash: neighbours within the small radius take
+      // the same damage as the direct hit (no chain reactions).
+      const tp = pathPos(target.s);
+      burst(e, tp.x, tp.y, "#fbbf24", 8);
+      for (const other of [...e.segments]) {
+        if (other === target || !other.alive || other.s <= -SEG_R || other.s >= PATH_LEN) continue;
+        if (p.hit.has(other.id)) continue;
+        const pos = pathPos(other.s);
+        if (Math.hypot(pos.x - tp.x, pos.y - tp.y) <= p.splashRadius) {
+          p.hit.add(other.id);
+          damageSegment(e, other, hitDmg, { noChain: true, source: p.source ?? "basic" });
+        }
+      }
+    }
     if (e.cls === "mage" && e.build.classTalent && !p.source && !wasSteel) {
       // 元素共鳴: the magic orb resonates into the nearest other segment.
       const tp = pathPos(target.s);
@@ -1756,7 +1815,8 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
 
   // --- mage chain lightning (auto-cast extra skill): strikes the
   // front segment then jumps to the nearest unhit segment within
-  // 175px, up to 6 segments, damage decaying 15% per jump.
+  // 175px, up to 6 segments, damage decaying 12% per jump. Buffed
+  // 2.6->3.4: its cast total was a fifth of the gunner sniper's.
   if (e.cls === "mage" && e.build.hasSniper && e.time >= e.sniperReadyAt) {
     const front = e.segments.find((seg) => seg.alive && seg.s > 0 && seg.s < PATH_LEN);
     if (front) {
@@ -1772,7 +1832,7 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
         burst(e, pos.x, pos.y, "#c4b5fd", 5);
         damageSegment(
           e, cur,
-          atk * 2.6 * Math.pow(1.5, e.build.sniperDmgLv) * Math.pow(0.85, jump),
+          atk * 3.4 * Math.pow(1.5, e.build.sniperDmgLv) * Math.pow(0.88, jump),
           { skill: true, source: "extra" },
         );
         let next: Segment | null = null;
@@ -1847,6 +1907,7 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
           vx: Math.cos(ang) * 640, vy: Math.sin(ang) * 640,
           pierce: 0, bounce: 0, hit: new Set(), dead: false, bounced: 0, extraLeft: 0,
           source: "ult",
+          splashRadius: 38,
           dmgMul: 0.42 * Math.pow(1.7, e.build.ultDmgLv), // robot bullets scaled with HP raise
         });
       }
@@ -1867,7 +1928,7 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
       burst(e, g.tx, g.ty, "#f59e0b", 30);
       e.shake = Math.max(e.shake, 0.22);
       if (!muted) beep(90, 0.3, "sawtooth", 0.1, 40);
-      const dmg = atk * 4.5 * Math.pow(1.65, e.build.skill2DmgLv);
+      const dmg = atk * 5.2 * Math.pow(1.65, e.build.skill2DmgLv); // buffed: grenade cast total lagged the sustained zones
       for (const seg of e.segments) {
         if (!seg.alive || seg.s <= 0) continue;
         const pos = pathPos(seg.s);
@@ -1885,12 +1946,12 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
   for (const zone of e.zones) {
     if (e.time < zone.until && e.time >= zone.tickAt) {
       zone.tickAt = e.time + 0.25;
-      // Sustained zone must out-damage the gunner's one-shot grenade
-      // (4.5x attack per segment): 12 ticks over 3s at 0.45/0.48x =
-      // 5.4/5.76x per segment eating the full zone (1.2–1.28x grenade),
-      // and simulated cast totals ~54–57 mul-sum vs grenade ~34
-      // (zone centres on the densest spot, grenade targets at random).
-      const mul = zone.slow ? 0.3 : zone.kind === "archer" || zone.kind === "mage" ? 0.45 : 0.42;
+      // Sustained zone vs the gunner's one-shot grenade (5.2x attack
+      // per segment): 12 ticks over 3s. Archer tick buffed 0.45->0.52
+      // (lowest attack of the zone classes, skill DPS lagged); mage
+      // 0.45 and swordsman 0.42 unchanged — targeted buffs only, no
+      // overall inflation, chapter difficulty untouched.
+      const mul = zone.slow ? 0.3 : zone.kind === "archer" ? 0.52 : zone.kind === "mage" ? 0.45 : 0.42;
       for (const seg of [...e.segments]) {
         if (!seg.alive || seg.s <= 0) continue;
         const pos = pathPos(seg.s);
@@ -1934,25 +1995,80 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
   // Keep the zone alive until its last weapons have landed and faded.
   e.zones = e.zones.filter((z) => e.time < z.until || z.drops.length > 0);
 
-  // --- 御劍護體: orbiting swords slash dragon segments they touch.
-  if (e.time < e.orbitUntil) {
-    const { count, radius, spin } = orbitParams(e);
-    e.orbitAngle += spin * dt;
-    const cx = e.heroX;
-    const cy = HERO_Y - 48;
+  // --- 御劍劍陣: the formation roams the field diagonally, slashing
+  // dragon segments its swords touch, bouncing irregularly off the
+  // walls and dissipating on the third wall contact. Movement is
+  // sub-stepped so a fast array can neither tunnel through a wall
+  // nor skip over a segment between frames.
+  if (e.swordArray) {
+    const arr = e.swordArray;
+    const { count, radius, spin, speed } = swordArrayParams(e);
     const power = Math.pow(1.4, e.build.skill3Lv);
-    for (let i = 0; i < count; i += 1) {
-      const a = e.orbitAngle + (i / count) * Math.PI * 2;
-      const sx = cx + Math.cos(a) * radius;
-      const sy = cy + Math.sin(a) * radius * 0.82;
-      for (const seg of [...e.segments]) {
-        if (!seg.alive || seg.s <= 0 || seg.s >= PATH_LEN) continue;
-        if (e.time < (e.orbitHitAt.get(seg.id) ?? 0)) continue;
-        const pos = pathPos(seg.s);
-        if (Math.hypot(pos.x - sx, pos.y - sy) <= 34) {
-          e.orbitHitAt.set(seg.id, e.time + 0.5);
-          burst(e, pos.x, pos.y, "#7dd3fc", 7);
-          damageSegment(e, seg, atk * 0.9 * power, { skill: true, source: "skill3" });
+    const minX = radius + 8;
+    const maxX = W - radius - 8;
+    const minY = radius + 8;
+    const maxY = H - radius - 8;
+    const subSteps = Math.max(1, Math.ceil((speed * dt) / 12));
+    const sdt = dt / subSteps;
+    for (let step = 0; step < subSteps && e.swordArray; step += 1) {
+      arr.angle += spin * sdt;
+      arr.x += arr.vx * sdt;
+      arr.y += arr.vy * sdt;
+      let hitLeft = false;
+      let hitRight = false;
+      let hitTop = false;
+      let hitBottom = false;
+      if (arr.x < minX) { arr.x = minX; arr.vx = Math.abs(arr.vx); hitLeft = true; }
+      else if (arr.x > maxX) { arr.x = maxX; arr.vx = -Math.abs(arr.vx); hitRight = true; }
+      if (arr.y < minY) { arr.y = minY; arr.vy = Math.abs(arr.vy); hitTop = true; }
+      else if (arr.y > maxY) { arr.y = maxY; arr.vy = -Math.abs(arr.vy); hitBottom = true; }
+      if (hitLeft || hitRight || hitTop || hitBottom) {
+        arr.wallHits += (hitLeft || hitRight ? 1 : 0) + (hitTop || hitBottom ? 1 : 0);
+        if (arr.wallHits >= 3) {
+          burst(e, arr.x, arr.y, "#7dd3fc", 30);
+          burst(e, arr.x, arr.y, "#e0f2fe", 16);
+          addFloater(e, arr.x, arr.y - radius - 14, "劍陣消散", "#7dd3fc", true);
+          if (!muted) beep(880, 0.22, "sawtooth", 0.05, 220);
+          e.swordArray = null;
+          break;
+        }
+        // Irregular rebound: reflect, then veer by a random angle so
+        // the path never settles into a predictable loop, keeping
+        // both components clearly diagonal and pointed back inside.
+        const veer = (0.18 + Math.random() * 0.26) * (Math.random() < 0.5 ? -1 : 1);
+        const cos = Math.cos(veer);
+        const sin = Math.sin(veer);
+        const vx = arr.vx * cos - arr.vy * sin;
+        const vy = arr.vx * sin + arr.vy * cos;
+        arr.vx = vx;
+        arr.vy = vy;
+        if (hitLeft) arr.vx = Math.abs(arr.vx);
+        if (hitRight) arr.vx = -Math.abs(arr.vx);
+        if (hitTop) arr.vy = Math.abs(arr.vy);
+        if (hitBottom) arr.vy = -Math.abs(arr.vy);
+        const floor = speed * 0.38;
+        if (Math.abs(arr.vx) < floor) arr.vx = Math.sign(arr.vx || 1) * floor;
+        if (Math.abs(arr.vy) < floor) arr.vy = Math.sign(arr.vy || 1) * floor;
+        const mag = Math.hypot(arr.vx, arr.vy) || 1;
+        arr.vx = (arr.vx / mag) * speed;
+        arr.vy = (arr.vy / mag) * speed;
+        burst(e, arr.x, arr.y, "#7dd3fc", 12);
+        addFloater(e, arr.x, arr.y - radius - 14, `劍陣反彈 ${arr.wallHits}/3`, "#7dd3fc");
+        if (!muted) beep(1320, 0.12, "triangle", 0.05, 1760);
+      }
+      for (let i = 0; i < count; i += 1) {
+        const a = arr.angle + (i / count) * Math.PI * 2;
+        const sx = arr.x + Math.cos(a) * radius;
+        const sy = arr.y + Math.sin(a) * radius * 0.82;
+        for (const seg of [...e.segments]) {
+          if (!seg.alive || seg.s <= 0 || seg.s >= PATH_LEN) continue;
+          if (e.time < (e.swordArrayHitAt.get(seg.id) ?? 0)) continue;
+          const pos = pathPos(seg.s);
+          if (Math.hypot(pos.x - sx, pos.y - sy) <= 34) {
+            e.swordArrayHitAt.set(seg.id, e.time + 0.5);
+            burst(e, pos.x, pos.y, "#7dd3fc", 7);
+            damageSegment(e, seg, atk * 0.9 * power, { skill: true, source: "skill3" });
+          }
         }
       }
     }
@@ -3312,14 +3428,27 @@ function drawGame(ctx: CanvasRenderingContext2D, e: Engine) {
     ctx.textBaseline = "alphabetic";
   }
 
-  // 御劍護體: swords circling the hero (tangent-pointing, with trails),
-  // clearly distinct from 萬劍訣's sky-falling swords.
-  if (e.time < e.orbitUntil) {
-    const { count, radius } = orbitParams(e);
-    const cx = e.heroX;
-    const cy = HERO_Y - 48;
+  // 御劍劍陣: the roaming formation (dashed ring, tangent swords,
+  // motion trail, wall-contact pips), clearly distinct from 萬劍訣's
+  // sky-falling swords and never centred on the hero.
+  if (e.swordArray) {
+    const arr = e.swordArray;
+    const { count, radius, speed } = swordArrayParams(e);
+    const cx = arr.x;
+    const cy = arr.y;
     ctx.save();
-    ctx.strokeStyle = "rgba(125,211,252,0.35)";
+    // fading trail behind the direction of travel
+    for (let t = 3; t >= 1; t -= 1) {
+      ctx.strokeStyle = `rgba(125,211,252,${0.10 + (3 - t) * 0.07})`;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.ellipse(
+        cx - (arr.vx / speed) * t * 22, cy - (arr.vy / speed) * t * 22,
+        radius, radius * 0.82, 0, 0, Math.PI * 2,
+      );
+      ctx.stroke();
+    }
+    ctx.strokeStyle = "rgba(125,211,252,0.45)";
     ctx.lineWidth = 2;
     ctx.setLineDash([6, 8]);
     ctx.beginPath();
@@ -3327,10 +3456,9 @@ function drawGame(ctx: CanvasRenderingContext2D, e: Engine) {
     ctx.stroke();
     ctx.setLineDash([]);
     for (let i = 0; i < count; i += 1) {
-      const a = e.orbitAngle + (i / count) * Math.PI * 2;
+      const a = arr.angle + (i / count) * Math.PI * 2;
       const sx = cx + Math.cos(a) * radius;
       const sy = cy + Math.sin(a) * radius * 0.82;
-      // trail arc behind the sword
       ctx.strokeStyle = "rgba(125,211,252,0.5)";
       ctx.lineWidth = 5;
       ctx.lineCap = "round";
@@ -3350,6 +3478,19 @@ function drawGame(ctx: CanvasRenderingContext2D, e: Engine) {
       }
       ctx.restore();
       burstGlow(ctx, sx, sy);
+    }
+    // wall-contact pips: filled = walls already touched (3rd = gone)
+    for (let i = 0; i < 3; i += 1) {
+      ctx.beginPath();
+      ctx.arc(cx + (i - 1) * 16, cy - radius * 0.82 - 14, 5, 0, Math.PI * 2);
+      if (i < arr.wallHits) {
+        ctx.fillStyle = "#38bdf8";
+        ctx.fill();
+      } else {
+        ctx.strokeStyle = "rgba(125,211,252,0.8)";
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+      }
     }
     ctx.restore();
   }
@@ -3481,7 +3622,7 @@ interface HudState {
   hasSniper: boolean; sniperCd: number; robotsLeft: number; swordLv: number;
   phaseName: string; phaseDesc: string; combo: number; shieldCharges: number;
   hasSkill3: boolean; skill3Cd: number; bonusStars: number; demonStage: boolean;
-  skillLv: number; skillMul: number; burstLeft: number; orbitLeft: number;
+  skillLv: number; skillMul: number; burstLeft: number; swordArrayHits: number;
 }
 
 /** One row of the end-of-run damage table. */
@@ -3788,14 +3929,14 @@ export function App() {
           bonusStars: e.bonusStars, demonStage: e.demonStage,
           skillLv: skillLevels(e), skillMul: skillSetMul(e),
           burstLeft: Math.max(0, e.burstUntil - e.time),
-          orbitLeft: Math.max(0, e.orbitUntil - e.time),
+          swordArrayHits: e.swordArray ? e.swordArray.wallHits : -1,
         });
       }
 
       // Level-up: pause and offer 3 talents.
       if (e.pendingLevels > 0 && cards === null && !e.over) {
         setRerolls(saveRef.current.baseAttackLv >= 15 ? 2 : 1);
-        setCards(drawTalents(e.build, CLASSES[e.cls], { phase: e.phaseIdx + 1, skillLv: skillLevels(e), kills: e.kills }));
+        setCards(drawTalents(e.build, CLASSES[e.cls], { phase: e.phaseIdx + 1, skillLv: skillLevels(e), kills: e.kills, battleLv: e.battleLv }));
         if (!saveRef.current.muted) beep(784, 0.18, "triangle", 0.07, 1175);
       }
 
@@ -3859,7 +4000,7 @@ export function App() {
     const e = engineRef.current;
     if (!e || rerolls <= 0) return;
     setRerolls(rerolls - 1);
-    setCards(drawTalents(e.build, CLASSES[e.cls], { phase: e.phaseIdx + 1, skillLv: skillLevels(e), kills: e.kills }));
+    setCards(drawTalents(e.build, CLASSES[e.cls], { phase: e.phaseIdx + 1, skillLv: skillLevels(e), kills: e.kills, battleLv: e.battleLv }));
   };
 
   const fireUlt = () => {
@@ -3978,7 +4119,7 @@ export function App() {
             {cls.evolves && (
               <span>・{(hud?.swordLv ?? 0) >= 1 ? `劍氣 Lv.${hud?.swordLv}（每發打 3 段）` : "飛劍強化 0/3"}</span>
             )}
-            {(hud?.orbitLeft ?? 0) > 0 && <span className="font-bold text-sky-300">・御劍護體 {hud?.orbitLeft.toFixed(0)}s</span>}
+            {(hud?.swordArrayHits ?? -1) >= 0 && <span className="font-bold text-sky-300">・御劍劍陣 碰牆 {hud?.swordArrayHits}/3</span>}
             {save.equippedPet && (save.pets[save.equippedPet] ?? 0) > 0 && (
               <span className="font-bold" style={{ color: PETS[save.equippedPet].color }}>
                 ・{PETS[save.equippedPet].emoji} {PETS[save.equippedPet].name} Lv.{save.pets[save.equippedPet]}
@@ -4097,15 +4238,11 @@ export function App() {
                     key={card.id}
                     type="button"
                     onClick={() => chooseCard(card)}
-                    className={`rounded-2xl border-2 p-4 text-left shadow-lg transition active:scale-[0.98] ${
-                      card.rare
-                        ? "border-amber-300 bg-gradient-to-br from-amber-500/35 to-[var(--surface)]"
-                        : "border-[var(--border)] bg-[var(--surface)]"
-                    }`}
+                    className={`rounded-2xl border-2 p-4 text-left transition active:scale-[0.98] ${RARITY_STYLE[card.rarity].card}`}
                   >
                     <span className="flex items-center gap-2">
-                      <span className="rounded-md bg-black/40 px-1.5 py-0.5 text-xs font-bold text-amber-200">{card.tag}</span>
-                      <span className="text-lg font-black">{card.title}</span>
+                      <span className={`rounded-md px-1.5 py-0.5 text-xs font-bold ${RARITY_STYLE[card.rarity].chip}`}>{card.tag}</span>
+                      <span className={`text-lg font-black ${RARITY_STYLE[card.rarity].title}`}>{card.title}</span>
                     </span>
                     <span className="mt-1 block text-sm text-[var(--dim)]">{card.desc}</span>
                   </button>
@@ -4259,6 +4396,22 @@ export function App() {
     );
   }
 
+  // Class-card stats, "base -> opening value": attack includes the base
+  // talent multiplier and the equipped aura pet (花精靈/天竺鼠LULU), fire
+  // rate includes only that aura — the same factors currentAttack and the
+  // firing loop apply at battle start (in-battle talents/orbs add later).
+  const auraPetId =
+    save.equippedPet && (save.pets[save.equippedPet] ?? 0) > 0 &&
+    (save.equippedPet === "flowerFairy" || save.equippedPet === "guineaPig")
+      ? save.equippedPet
+      : null;
+  const auraPower = auraPetId ? petPower(auraPetId, save.pets[auraPetId] ?? 1) : null;
+  const openingAttack = (info: ClassInfo) =>
+    info.attack * baseAttackMultiplier(save.baseAttackLv) * (1 + (auraPower?.atkPct ?? 0) / 100);
+  const openingRate = (info: ClassInfo) =>
+    info.fireRate * (1 + (auraPower?.ratePct ?? 0) / 100);
+  const fmtStat = (v: number, digits: number) => String(Number(v.toFixed(digits)));
+
   // -------------------------------------------------------------- home
   return (
     <div className="mx-auto min-h-dvh w-full max-w-[560px] bg-[var(--bg)] px-4 pb-safe">
@@ -4275,7 +4428,80 @@ export function App() {
         </button>
       </div>
 
-      <div className="mt-3 grid grid-cols-2 gap-2" role="tablist" aria-label="主畫面分頁">
+      <h1 className="mt-4 text-lg font-black">章節（一局約 5~6 分鐘）</h1>
+      <div className="mt-2 grid grid-cols-4 gap-2">
+        {chapterButtons.map((ch) => {
+          const locked = ch > maxChapter;
+          const cleared = ch <= save.clearedChapter;
+          return (
+            <button
+              key={ch}
+              type="button"
+              disabled={locked}
+              aria-label={locked ? `第 ${ch} 章未解鎖` : `開始第 ${ch} 章`}
+              onClick={() => startBattle(ch)}
+              className={`rounded-2xl py-3 font-black ${
+                locked
+                  ? "bg-black/30 text-[var(--dim)] opacity-50"
+                  : ch === maxChapter
+                    ? "bg-amber-500 text-black"
+                    : "bg-[var(--surface)]"
+              }`}
+            >
+              {locked ? "🔒" : cleared ? "★" : "▶"} {ch}
+              <span className="block text-[11px] font-bold opacity-80">
+                {chapterInfo(ch).segments} 段・龍群
+              </span>
+            </button>
+          );
+        })}
+      </div>
+
+      <h2 className="mt-5 text-lg font-black">選職業</h2>
+      <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-4">
+        {(Object.keys(CLASSES) as ClassId[]).map((id) => {
+          const info = CLASSES[id];
+          const selected = save.selectedClass === id;
+          return (
+            <button
+              key={id}
+              type="button"
+              aria-label={`選擇職業 ${info.name}，攻擊 ${info.attack} 到 ${fmtStat(openingAttack(info), 1)}，攻速 ${fmtStat(info.fireRate, 2)} 到 ${fmtStat(openingRate(info), 2)} 發每秒`}
+              aria-pressed={selected}
+              onClick={() => {
+                updateSave({ selectedClass: id });
+                playShot(id, save.muted);
+              }}
+              className={`rounded-2xl border-2 p-2 text-center ${
+                selected ? "bg-[var(--surface)]" : "border-[var(--border)] bg-black/20 opacity-80"
+              }`}
+              style={selected ? { borderColor: info.color } : undefined}
+            >
+              <img
+                src={PORTRAITS[id]}
+                alt={`${info.name}正面圖`}
+                className="mx-auto block h-40 w-full object-contain sm:h-36"
+                draggable={false}
+              />
+              <span className="mt-1 block font-black" style={{ color: info.color }}>{info.name}</span>
+              <span className="block whitespace-nowrap text-[11px] leading-4 tracking-tight text-[var(--dim)] sm:text-[10px]">
+                攻擊 {info.attack} → <b className="text-[var(--text)]">{fmtStat(openingAttack(info), 1)}</b>・{info.projectile}
+              </span>
+              <span className="block whitespace-nowrap text-[11px] leading-4 tracking-tight text-[var(--dim)] sm:text-[10px]">
+                攻速 {fmtStat(info.fireRate, 2)} → <b className="text-[var(--text)]">{fmtStat(openingRate(info), 2)}</b> 發/秒
+              </span>
+            </button>
+          );
+        })}
+      </div>
+      <p className="mt-1.5 text-xs leading-5 text-[var(--dim)]">
+        角色下方為「基礎 → 開局實際」：攻擊含基礎天賦 Lv.{save.baseAttackLv}（x{baseAttackMultiplier(save.baseAttackLv).toFixed(2)}）
+        {auraPower && auraPetId
+          ? <>＋{PETS[auraPetId].name} Lv.{save.pets[auraPetId]} 光環（攻擊 +{fmtStat(auraPower.atkPct, 1)}%、攻速 +{fmtStat(auraPower.ratePct, 1)}%）</>
+          : "，目前未帶攻擊／攻速光環寵物"}
+        ；攻速不吃基礎天賦。戰鬥中三選一天賦、接球等加成另計。
+      </p>
+      <div className="mt-4 grid grid-cols-2 gap-2" role="tablist" aria-label="主畫面分頁">
         <button
           type="button" role="tab" aria-selected={homeTab === "main"}
           onClick={() => setHomeTab("main")}
@@ -4296,7 +4522,7 @@ export function App() {
 
       {homeTab === "pets" ? (
         <section aria-label="寵物頁">
-          <h1 className="mt-4 text-lg font-black">寵物夥伴（裝備一隻上場）</h1>
+          <h2 className="mt-4 text-lg font-black">寵物夥伴（裝備一隻上場）</h2>
           <p className="mt-1 text-sm leading-6 text-[var(--dim)]">
             攻擊型自動打怪、Buff 型專心加成、均衡型兩邊都沾。寵物固定站在畫面右下角默默自動出手（不跟隨主角、不擋技能鈕；大小與位置固定，主角移動靠近也不會縮小或移位，保持不透明），傷害在結算表獨立一列；
             例外是免費寵物天竺鼠LULU：開局就解鎖、只有光環不會攻擊，戰鬥中照自己的路線在畫面底部左右跑來跑去、偶爾停下吃瓜子，主角移動不會影響她的大小與位置（保持不透明）。
@@ -4463,41 +4689,7 @@ export function App() {
         </section>
       ) : (
         <>
-      <h1 className="mt-4 text-lg font-black">選職業</h1>
-      <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-4">
-        {(Object.keys(CLASSES) as ClassId[]).map((id) => {
-          const info = CLASSES[id];
-          const selected = save.selectedClass === id;
-          return (
-            <button
-              key={id}
-              type="button"
-              aria-label={`選擇職業 ${info.name}`}
-              aria-pressed={selected}
-              onClick={() => {
-                updateSave({ selectedClass: id });
-                playShot(id, save.muted);
-              }}
-              className={`rounded-2xl border-2 p-2 text-center ${
-                selected ? "bg-[var(--surface)]" : "border-[var(--border)] bg-black/20 opacity-80"
-              }`}
-              style={selected ? { borderColor: info.color } : undefined}
-            >
-              <img
-                src={PORTRAITS[id]}
-                alt={`${info.name}正面圖`}
-                className="mx-auto block h-40 w-full object-contain sm:h-36"
-                draggable={false}
-              />
-              <span className="mt-1 block font-black" style={{ color: info.color }}>{info.name}</span>
-              <span className="block text-xs text-[var(--dim)]">
-                攻擊 {Math.round(info.attack * baseAttackMultiplier(save.baseAttackLv))}・{info.projectile}
-              </span>
-            </button>
-          );
-        })}
-      </div>
-      <div className="mt-2 rounded-2xl bg-[var(--surface)] p-3 text-sm leading-6">
+      <div className="mt-4 rounded-2xl bg-[var(--surface)] p-3 text-sm leading-6">
         <p>{cls.desc}</p>
         <p className="mt-1">
           <b style={{ color: cls.color }}>第二技能・{cls.skill2.name}</b>：{cls.skill2.desc}（冷卻 {cls.skill2.cooldown} 秒，戰鬥中升等三選一取得，點左下按鈕手動釋放）
@@ -4593,35 +4785,6 @@ export function App() {
         )}
       </div>
 
-      <h2 className="mt-5 text-lg font-black">章節（一局約 5~6 分鐘）</h2>
-      <div className="mt-2 grid grid-cols-4 gap-2">
-        {chapterButtons.map((ch) => {
-          const locked = ch > maxChapter;
-          const cleared = ch <= save.clearedChapter;
-          return (
-            <button
-              key={ch}
-              type="button"
-              disabled={locked}
-              aria-label={locked ? `第 ${ch} 章未解鎖` : `開始第 ${ch} 章`}
-              onClick={() => startBattle(ch)}
-              className={`rounded-2xl py-3 font-black ${
-                locked
-                  ? "bg-black/30 text-[var(--dim)] opacity-50"
-                  : ch === maxChapter
-                    ? "bg-amber-500 text-black"
-                    : "bg-[var(--surface)]"
-              }`}
-            >
-              {locked ? "🔒" : cleared ? "★" : "▶"} {ch}
-              <span className="block text-[11px] font-bold opacity-80">
-                {chapterInfo(ch).segments} 段・龍群
-              </span>
-            </button>
-          );
-        })}
-      </div>
-
       <details className="mt-5 rounded-2xl bg-[var(--surface)] p-4 text-sm leading-6">
         <summary className="cursor-pointer font-black">玩法說明（完整版）</summary>
         <div className="mt-2 space-y-3 text-[var(--dim)]">
@@ -4638,6 +4801,15 @@ export function App() {
             <ul className="list-disc pl-5">
               <li><b>基礎天賦（局外・永久）</b>：用星星升攻擊強化，每級初始攻擊 +14%，沒有減少冷卻。通關得星星，首次通關最多，重打也有少量，失敗依擊殺給少量。</li>
               <li><b>戰鬥天賦（局內・每局重選）</b>：打死一定數量升等（第一次 6 隻，之後越來越多），戰鬥暫停三選一，可重抽一次。一局約升 13 等。</li>
+              <li>
+                卡片顏色看稀有度：
+                <span className="mx-1 inline-block h-3 w-3 rounded-sm border border-[#a97e1c] bg-[#4a3608] align-[-2px]" aria-hidden="true" />
+                <b className="text-amber-300">暗金</b>最稀有——大招取得、職業質變、多重、彈跳、技能傷害疊層；
+                <span className="mx-1 inline-block h-3 w-3 rounded-sm border border-blue-500 bg-blue-800 align-[-2px]" aria-hidden="true" />
+                <b className="text-blue-300">藍色</b>——技能取得與強化、貫穿、連攜；
+                <span className="mx-1 inline-block h-3 w-3 rounded-sm border border-emerald-600 bg-emerald-800 align-[-2px]" aria-hidden="true" />
+                <b className="text-emerald-300">綠色</b>——攻擊、射速、暴擊等一般屬性，最常出現。大招就算一直沒抽到，戰鬥 Lv.8 起也會保證出現在三選一裡。
+              </li>
               <li>通用：多重（2／3／4 發，每發傷害遞減 100%／92%／85%／78%）、貫穿、攻擊 +25%、射速 +18%、暴擊 +12%。</li>
               <li><b>彈跳（後期爽感）</b>：前期天賦池不出現，階段 4 後（或技能集結 6 層／擊殺 150）才稀有進池；上限 3 次，彈跳傷害依序衰減 70%／50%／35%，與貫穿共用每發最多額外命中 3 段，鋼鐵段擋下。後段血厚時負責整頁跳數字清小段，厚血段仍靠技能疊層集結。</li>
               <li>連攜質變：暴擊爆炸、擊殺連鎖閃電、磁吸接球（接綠球射速 +40%）、閃避護盾（躲紅球／火球得護盾＋怒氣）、技能命中返還冷卻、連殺狂潮（連殺 15+ 攻擊 +15%／射速 +25%）、背水一戰（龍頭逼近防線時全傷害 +35%）、接球狂熱（接綠球技能冷卻 -1.2 秒）。</li>
@@ -4649,10 +4821,10 @@ export function App() {
           <section>
             <h3 className="font-black text-[var(--text)]">四職業技能</h3>
             <ul className="list-disc pl-5">
-              <li><b>弓箭手</b>：箭雨（冷卻 12 秒，手動，怪物密集區持續降箭）；獵手標記（冷卻 16 秒，手動，標記前 5 段受傷 +50%、死亡爆炸）；大招暴風箭（冷卻 26 秒，腳下聚風、暴風向上貫穿正前方一整條大範圍，點按鈕釋放）。</li>
-              <li><b>槍手</b>：基礎單一手槍；手榴彈（冷卻 10 秒，手動，扔向怪物最密集處，單發範圍高傷害）；閃光彈（冷卻 18 秒，手動，範圍暈眩停住 2.5 秒）；狙擊槍（冷卻 9 秒，自動，單一直線高傷害但很細）；大招飛行機器人（冷卻 34 秒，召喚兩台持續機槍掃射約 12 秒）。</li>
+              <li><b>弓箭手</b>：箭雨（冷卻 12 秒，手動，怪物密集區持續降箭）；獵手標記（冷卻 16 秒，手動，標記前 6 段受傷 +50%、死亡爆炸）；大招暴風箭（冷卻 26 秒，腳下聚風、暴風向上貫穿正前方一整條大範圍，點按鈕釋放）。</li>
+              <li><b>槍手</b>：基礎單一手槍；手榴彈（冷卻 10 秒，手動，扔向怪物最密集處，單發範圍高傷害）；閃光彈（冷卻 18 秒，手動，範圍暈眩停住 2.5 秒）；狙擊槍（冷卻 9 秒，自動，單一直線高傷害但很細）；大招飛行機器人（冷卻 34 秒，召喚兩台持續機槍掃射約 12 秒，砲彈命中小範圍濺射、濺射與直擊同傷）。</li>
               <li><b>女法師</b>：普攻魔法彈；隕石術（冷卻 12 秒，手動，怪物密集區持續降下火球隕石）；冰霜新星（冷卻 16 秒，手動，範圍傷害＋減速 50% 持續 3 秒阻擋推進）；閃電鏈（冷卻 9 秒，自動，連鎖跳向附近 6 段、傷害逐跳衰減）；大招星辰墜落（冷卻 30 秒，轟擊正前方一整條寬幅範圍）。</li>
-              <li><b>修仙劍客</b>：基礎飛劍，抽到「飛劍強化」一次就變寬幅劍氣、每發橫掃 3 段（主目標全傷、另外兩段 15%→22%→30%），強化越多次橫幅越寬、第三次進化大劍氣，多重一樣分裂成多道劍氣（後期彈跳上限 3 次衰減／加傷害保留，唯一基礎進化）；萬劍訣（冷卻 12 秒，手動，天上持續降下大量飛劍）；御劍護體（冷卻 17 秒，手動，3~6 把飛劍環繞自身旋轉、碰到龍段斬擊，強化加劍數／半徑／轉速，跟萬劍訣完全不同）；大招天劍（冷卻 26 秒，腳下聚劍意、天劍向上貫穿整條直線高傷害）。</li>
+              <li><b>修仙劍客</b>：基礎飛劍，抽到「飛劍強化」一次就變寬幅劍氣、每發橫掃 3 段（主目標全傷、另外兩段 15%→22%→30%），強化越多次橫幅越寬、第三次進化大劍氣，多重一樣分裂成多道劍氣（後期彈跳上限 3 次衰減／加傷害保留，唯一基礎進化）；萬劍訣（冷卻 12 秒，手動，天上持續降下大量飛劍）；御劍劍陣（冷卻 17 秒，手動，3~6 把飛劍結陣飛入戰場不規則斜向移動、碰牆反彈、碰牆第 3 次消散，碰到龍段斬擊，強化加劍數／範圍／速度／傷害但反彈次數不變，不圍繞主角）；大招天劍（冷卻 26 秒，腳下聚劍意、天劍向上貫穿整條直線高傷害）。</li>
             </ul>
           </section>
           <section>
@@ -4684,6 +4856,7 @@ export function App() {
       </details>
         </>
       )}
+
       <div className="h-6" />
     </div>
   );

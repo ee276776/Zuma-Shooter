@@ -44,7 +44,7 @@ export const CLASSES: Record<ClassId, ClassInfo> = {
     },
     skill3: {
       name: "獵手標記",
-      desc: "手動釋放：標記最前方 5 段 6 秒，受傷 +50%，被標記者死亡時爆炸波及鄰段",
+      desc: "手動釋放：標記最前方 6 段 6 秒，受傷 +50%，被標記者死亡時爆炸波及鄰段",
       cooldown: 16,
     },
     ult: {
@@ -80,7 +80,7 @@ export const CLASSES: Record<ClassId, ClassInfo> = {
     },
     ult: {
       name: "飛行機器人",
-      desc: "手動釋放：召喚兩台飛行機器人，持續一段時間機槍掃射",
+      desc: "手動釋放：召喚兩台飛行機器人，持續一段時間機槍掃射；砲彈命中時小範圍濺射，濺射傷害與直擊相同",
       cooldown: 34,
     },
   },
@@ -101,8 +101,8 @@ export const CLASSES: Record<ClassId, ClassInfo> = {
       cooldown: 12,
     },
     skill3: {
-      name: "御劍護體",
-      desc: "手動釋放：3 把飛劍環繞自身旋轉 5 秒，碰到龍段就斬擊跳字；強化增加劍數（最多 6 把）、半徑、轉速與持續時間。跟萬劍訣天上落劍完全不同，是貼身護體技",
+      name: "御劍劍陣",
+      desc: "手動釋放：3 把飛劍結成劍陣飛入戰場，不規則斜向移動、碰牆反彈，碰牆第 3 次消散；碰到龍段就斬擊跳字，不圍繞主角。強化增加劍數（最多 6 把）、劍陣範圍、移動與旋轉速度（反彈次數不變）",
       cooldown: 17,
     },
     ult: {
@@ -312,16 +312,32 @@ export type TalentId =
   | "orbfrenzy"
   | "classtalent";
 
+/** Card rarity, shown by colour only (no tier text on the card):
+ *  gold （暗金） = rarest — ult acquisition, class transformation,
+ *  multi-shot, bounce, skill-damage stacking; blue （藍） = skill
+ *  acquisition/upgrades and synergies; green （綠） = plain stats. */
+export type TalentRarity = "gold" | "blue" | "green";
+
 export interface TalentCard {
   id: TalentId;
   title: string;
   desc: string;
   tag: string;
-  rare: boolean;
-  /** Draw weight override (rare cards normally weigh 2.2). Bounce is
-   *  rare-styled but deliberately hard to draw even after it unlocks. */
+  rarity: TalentRarity;
+  /** Draw weight override (defaults by rarity, see RARITY_WEIGHT).
+   *  Bounce is gold but deliberately hard to draw even after it
+   *  unlocks; ult/multi weigh a little more so a build still forms. */
   weight?: number;
 }
+
+/** Per-card draw weight by rarity: gold rarest, green most common.
+ *  Blue sits between but has the most distinct cards, so skill /
+ *  synergy picks dominate a run while plain stats fill ~1 in 4. */
+export const RARITY_WEIGHT: Record<TalentRarity, number> = {
+  gold: 0.65,
+  blue: 1.3,
+  green: 1.6,
+};
 
 // ------------------------------------------------------- late-game bounce
 // Bounce used to be an early common talent at full damage with homing:
@@ -351,7 +367,13 @@ export interface TalentContext {
   /** Total stacked skill levels （技能集結）. */
   skillLv?: number;
   kills?: number;
+  /** Current battle level; from ULT_PITY_LEVEL the ult card is
+   *  guaranteed into the draw until taken, so gold-rarity never
+   *  locks a run out of its ult. */
+  battleLv?: number;
 }
+
+export const ULT_PITY_LEVEL = 8;
 
 export function bounceUnlocked(ctx: TalentContext): boolean {
   return (ctx.phase ?? 1) >= BOUNCE_UNLOCK_PHASE
@@ -427,11 +449,11 @@ export function availableTalents(
   const cards: TalentCard[] = [];
   const push = (
     id: TalentId, title: string, desc: string, tag: string,
-    rare = false, weight?: number,
+    rarity: TalentRarity = "green", weight?: number,
   ) => {
     const max = MAXES[id];
     if (max !== undefined && ownedCount(build, id) >= max) return;
-    cards.push({ id, title, desc, tag, rare, weight });
+    cards.push({ id, title, desc, tag, rarity, weight });
   };
 
   if (build.projectiles < 4) {
@@ -440,7 +462,8 @@ export function availableTalents(
       `多重${cls.projectile}・${build.projectiles + 1}發`,
       `每次射擊改為同時射出 ${build.projectiles + 1} 發${cls.projectile}（多重有遞減：每發傷害依序 100%／92%／85%／78%）`,
       "分裂／多重",
-      true,
+      "gold",
+      1.0,
     );
   }
   // Bounce is late-game only (see BOUNCE_* above): absent from the
@@ -451,11 +474,11 @@ export function availableTalents(
       `彈跳・後期解鎖（${build.bounce}/${BOUNCE_MAX}）`,
       `${cls.projectile}命中後彈向附近另一段，最多彈 ${BOUNCE_MAX} 次（目前 ${build.bounce} → ${build.bounce + 1} 次），彈跳傷害依序衰減 70%／50%／35%；與貫穿共用每發最多額外命中 ${EXTRA_HIT_CAP} 段，鋼鐵段擋下。後段整頁跳數字清小段，厚血段仍靠技能集結`,
       "後期爽感",
-      true,
-      0.5,
+      "gold",
+      0.4,
     );
   }
-  push("pierce", "貫穿", `${cls.projectile}可穿透 ${build.pierce + 1} 隻怪再消失（目前 ${build.pierce}；與彈跳共用每發最多額外命中 ${EXTRA_HIT_CAP} 段）`, "貫穿");
+  push("pierce", "貫穿", `${cls.projectile}可穿透 ${build.pierce + 1} 隻怪再消失（目前 ${build.pierce}；與彈跳共用每發最多額外命中 ${EXTRA_HIT_CAP} 段）`, "貫穿", "blue");
   push("attack", "攻擊強化", "本局攻擊 +25%", "攻擊");
   if (cls.evolves) {
     const lv = build.swordLv;
@@ -468,16 +491,19 @@ export function availableTalents(
           ? "劍氣橫幅更寬：每發橫掃 3 段（主目標全傷、另外兩段 22% 傷害）"
           : "進化大劍氣：橫幅最寬，每發橫掃 3 段（主目標全傷、另外兩段 30% 傷害；多重分裂／後期彈跳上限 3 次衰減／加傷害保留）",
       "基礎進化",
-      true,
+      // First pick transforms the basic attack and the third evolves
+      // it (gold); the middle widening is a plain upgrade (blue).
+      lv === 1 ? "blue" : "gold",
+      lv === 0 ? 1.0 : undefined,
     );
   }
   push("firerate", "射速強化", "本局射速 +18%", "射速");
   push("crit", "暴擊", `暴擊率 +12%（暴擊 2 倍傷害，目前 ${Math.round(build.critChance * 100)}%）`, "暴擊");
 
   if (!build.hasSkill2) {
-    push("skill2", `取得技能：${cls.skill2.name}`, cls.skill2.desc, "第二技能", true);
+    push("skill2", `取得技能：${cls.skill2.name}`, cls.skill2.desc, "第二技能", "blue");
   } else {
-    push("skill2dmg", `${cls.skill2.name}・傷害疊層`, `${cls.skill2.name}傷害 +55%（可重複疊至 5 層，計入技能集結）`, "技能疊層");
+    push("skill2dmg", `${cls.skill2.name}・傷害疊層`, `${cls.skill2.name}傷害 +55%（可重複疊至 5 層，計入技能集結）`, "技能疊層", "gold");
     push(
       "skill2area",
       `${cls.skill2.name}・範圍`,
@@ -485,55 +511,58 @@ export function availableTalents(
         ? "手榴彈爆炸範圍 +25%"
         : `${cls.skill2.name}範圍與持續時間增加`,
       "技能加強",
+      "blue",
     );
-    push("skill2cd", `${cls.skill2.name}・冷卻`, `${cls.skill2.name}冷卻 -18%`, "技能加強");
+    push("skill2cd", `${cls.skill2.name}・冷卻`, `${cls.skill2.name}冷卻 -18%`, "技能加強", "blue");
   }
 
   if (!build.hasUlt) {
-    push("ult", `取得大招：${cls.ult.name}`, cls.ult.desc, "大招", true);
+    push("ult", `取得大招：${cls.ult.name}`, cls.ult.desc, "大招", "gold", 1.0);
   } else {
-    push("ultdmg", `${cls.ult.name}・傷害疊層`, `${cls.ult.name}傷害 +60%（可重複疊至 5 層，計入技能集結）`, "技能疊層");
+    push("ultdmg", `${cls.ult.name}・傷害疊層`, `${cls.ult.name}傷害 +60%（可重複疊至 5 層，計入技能集結）`, "技能疊層", "gold");
     push(
       "ultwidth",
       cls.id === "gunner" ? `${cls.ult.name}・持續` : `${cls.ult.name}・寬度`,
       cls.id === "gunner" ? "飛行機器人持續時間 +35%" : `${cls.ult.name}打擊寬度 +35%`,
       "大招加強",
+      "blue",
     );
-    push("ultcd", `${cls.ult.name}・冷卻`, `${cls.ult.name}冷卻 -20%`, "大招加強");
+    push("ultcd", `${cls.ult.name}・冷卻`, `${cls.ult.name}冷卻 -20%`, "大招加強", "blue");
   }
 
   if (cls.extraSkill) {
     if (!build.hasSniper) {
-      push("sniper", `取得技能：${cls.extraSkill.name}`, cls.extraSkill.desc, "技能", true);
+      push("sniper", `取得技能：${cls.extraSkill.name}`, cls.extraSkill.desc, "技能", "blue");
     } else {
-      push("sniperdmg", `${cls.extraSkill.name}・傷害`, `${cls.extraSkill.name}傷害 +50%`, "技能加強");
-      push("snipercd", `${cls.extraSkill.name}・冷卻`, `${cls.extraSkill.name}冷卻 -20%`, "技能加強");
+      push("sniperdmg", `${cls.extraSkill.name}・傷害`, `${cls.extraSkill.name}傷害 +50%`, "技能加強", "blue");
+      push("snipercd", `${cls.extraSkill.name}・冷卻`, `${cls.extraSkill.name}冷卻 -20%`, "技能加強", "blue");
     }
   }
   if (!build.hasSkill3) {
-    push("skill3", `取得新技能：${cls.skill3.name}`, cls.skill3.desc, "新技能", true);
+    push("skill3", `取得新技能：${cls.skill3.name}`, cls.skill3.desc, "新技能", "blue");
   } else {
     push(
       "skill3up",
       `${cls.skill3.name}・強化`,
       cls.id === "swordsman"
-        ? `御劍護體強化：飛劍變多（3→6 把）、環繞半徑更大、轉速更快、持續更久、斬擊 +40%，冷卻 -15%（目前 Lv.${build.skill3Lv}）`
+        ? `御劍劍陣強化：飛劍變多（3→6 把）、劍陣範圍更大、移動與旋轉更快、斬擊 +40%，冷卻 -15%（碰牆第 3 次消散不變，目前 Lv.${build.skill3Lv}）`
         : `${cls.skill3.name}效果 +40%、冷卻 -15%（目前 Lv.${build.skill3Lv}）`,
       "技能加強",
+      "blue",
     );
   }
   // Qualitative synergies: change how you play, not just bigger numbers.
-  if (build.critChance > 0) push("critboom", "連攜・暴擊爆炸", "暴擊命中時爆炸，波及左右鄰段 40% 攻擊傷害", "連攜", true);
-  push("chainlightning", "連攜・擊殺閃電", "擊殺時 30% 機率連鎖閃電跳向附近 3 段，各 60% 攻擊傷害", "連攜", true);
-  push("magnet", "連攜・磁吸接球", "+球大幅磁吸向你；接住綠球後 4 秒射速 +40%", "連攜");
-  push("dodgeshield", "連攜・閃避護盾", "躲開紅球或火球落地時得 1 層護盾（擋下一次火球／紅球懲罰）並短暫攻擊 +20%", "連攜");
+  if (build.critChance > 0) push("critboom", "連攜・暴擊爆炸", "暴擊命中時爆炸，波及左右鄰段 40% 攻擊傷害", "連攜", "blue");
+  push("chainlightning", "連攜・擊殺閃電", "擊殺時 30% 機率連鎖閃電跳向附近 3 段，各 60% 攻擊傷害", "連攜", "blue");
+  push("magnet", "連攜・磁吸接球", "+球大幅磁吸向你；接住綠球後 4 秒射速 +40%", "連攜", "blue");
+  push("dodgeshield", "連攜・閃避護盾", "躲開紅球或火球落地時得 1 層護盾（擋下一次火球／紅球懲罰）並短暫攻擊 +20%", "連攜", "blue");
   if (build.hasSkill2 || build.hasUlt || build.hasSkill3) {
-    push("skillrefund", "連攜・技能返還", "技能命中龍段時返還其他技能冷卻（每段 0.12 秒，上限 1.5 秒／次）", "連攜");
+    push("skillrefund", "連攜・技能返還", "技能命中龍段時返還其他技能冷卻（每段 0.12 秒，上限 1.5 秒／次）", "連攜", "blue");
   }
   // New cross-class synergies: reward streaks, danger and orb play.
-  push("combosurge", "連攜・連殺狂潮", "連殺達 15 以上時攻擊 +15%、射速 +25%，連殺不斷就不熄火", "連攜", true);
-  push("laststand", "連攜・背水一戰", "龍頭逼近防線（路徑後 30%）時全傷害 +35%，越危險打越痛", "連攜", true);
-  push("orbfrenzy", "連攜・接球狂熱", "接住綠球時所有技能冷卻 -1.2 秒，接球變成技能加速器", "連攜");
+  push("combosurge", "連攜・連殺狂潮", "連殺達 15 以上時攻擊 +15%、射速 +25%，連殺不斷就不熄火", "連攜", "blue");
+  push("laststand", "連攜・背水一戰", "龍頭逼近防線（路徑後 30%）時全傷害 +35%，越危險打越痛", "連攜", "blue");
+  push("orbfrenzy", "連攜・接球狂熱", "接住綠球時所有技能冷卻 -1.2 秒，接球變成技能加速器", "連攜", "blue");
   // One qualitative talent per class: changes the basic attack's shape.
   const classCard: Record<ClassId, [string, string]> = {
     archer: ["質變・獵風連珠", "每第 6 輪射擊額外射出 2 支側翼箭（80% 傷害），箭幕週期性爆發"],
@@ -542,12 +571,13 @@ export function availableTalents(
     mage: ["質變・元素共鳴", "魔法彈命中後分裂出一道共鳴彈，跳向附近另一段造成 40% 傷害"],
   };
   const [ctTitle, ctDesc] = classCard[cls.id];
-  push("classtalent", ctTitle, ctDesc, "職業質變", true, 1.4);
+  push("classtalent", ctTitle, ctDesc, "職業質變", "gold", 0.65);
   return cards;
 }
 
-/** Draw 3 distinct cards. Rare cards (multi / skill / ult acquisition)
- *  are weighted up so a run reliably forms its build. */
+/** Draw 3 distinct cards, weighted by rarity (gold rarest). From
+ *  battle level ULT_PITY_LEVEL the ult card is guaranteed a slot
+ *  until taken, so a run never misses its ult to gold rarity. */
 export function drawTalents(
   build: BattleBuild,
   cls: ClassInfo,
@@ -557,7 +587,7 @@ export function drawTalents(
   const pool = availableTalents(build, cls, ctx);
   const picked: TalentCard[] = [];
   while (picked.length < 3 && pool.length > 0) {
-    const weights = pool.map((c) => c.weight ?? (c.rare ? 2.2 : 1));
+    const weights = pool.map((c) => c.weight ?? RARITY_WEIGHT[c.rarity]);
     const total = weights.reduce((a, b) => a + b, 0);
     let roll = rng() * total;
     let idx = 0;
@@ -571,6 +601,10 @@ export function drawTalents(
     }
     const [card] = pool.splice(idx, 1);
     if (card) picked.push(card);
+  }
+  if ((ctx.battleLv ?? 0) >= ULT_PITY_LEVEL && !picked.some((c) => c.id === "ult")) {
+    const ult = pool.find((c) => c.id === "ult");
+    if (ult && picked.length > 0) picked[picked.length - 1] = ult;
   }
   return picked;
 }
