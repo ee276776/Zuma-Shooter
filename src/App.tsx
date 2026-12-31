@@ -347,9 +347,10 @@ const GUINEA_MIN_X = 132; // between the bottom-left / bottom-right
 const GUINEA_MAX_X = 288; // skill buttons, so she never hides behind one
 // Pets never follow the hero: fixed station at the bottom-right (LULU
 // excepted — she runs the bottom lane), inside
-// the last S-bend between the y=416 and y=504 road rows and above the
-// ult button (bottom-right, ~96px), so it blocks neither the skill
-// buttons nor the hero lane. Hero movement never changes the pet's
+// the last S-bend between the y=416 and y=504 road rows. The skill
+// buttons sit 80px up from the bottom edge (raised clear of the hero
+// drag lane at the user's request), so the ult button's top edge may
+// overlap the pet station's lower fringe. Hero movement never changes the pet's
 // size or position — no shrink/shift yield, always fully opaque; the
 // hero may overlap it and the pet stays exactly as it was.
 const PET_STATION_X = 338;
@@ -416,7 +417,7 @@ function meteorFrame(age: number): number {
 // telegraph the zone, frames 4-9 loop while it bombards with multi-hit
 // ticks (each tick its own damage floater), frames 10-12 crater out.
 // The base zone is 300x300 on the 420x640 field — about 1/3 of the
-// screen — centred on the densest spot; CD 50s (ult-CD talent -20%/lv).
+// screen — centred on the densest spot; CD 36s (ult-CD talent -20%/lv).
 const starfallFramesImg = new Image();
 loadAsset(import("./assets/starfall-frames"), (url) => {
   starfallFramesImg.src = url;
@@ -871,14 +872,16 @@ function createEngine(
     }
   }
   const segments: Segment[] = [];
-  let sCursor = 780;
+  let sCursor = 830; // compact pacing: head starts deeper (was 780) for immediate pressure
   for (let i = 0; i < total; i += 1) {
     const kind = kinds[i] ?? "normal";
     const hp = Math.max(1, Math.round((baseHps[i] ?? 1) * (factors[i] ?? 1) * norm));
     let bonus = 0;
     if (kind === "normal" && i > 4) {
-      if (i % 18 === 6) bonus = 1 + (i % 2);
-      else if (i % 26 === 15) bonus = -1;
+      // Compact pacing: +- orbs denser (was every 18/26) so catch/dodge
+      // is a constant rhythm; runBonus cap unchanged.
+      if (i % 13 === 6) bonus = 1 + (i % 2);
+      else if (i % 20 === 15) bonus = -1;
     }
     if (i > 0) {
       sCursor -= SEG_SPACING + (dragonOf[i] !== dragonOf[i - 1] ? DRAGON_GAP : 0);
@@ -1139,7 +1142,7 @@ function burst(e: Engine, x: number, y: number, color: string, n: number) {
 
 
 // ------------------------------------------------------------ phase events
-// A run is cut into ~50s phases; each phase changes what the dragon
+// A run is cut into ~30s phases (compact pacing, was ~50s); each phase changes what the dragon
 // does to you, so you must change target / position / skill timing
 // instead of holding one spot for five minutes.
 const PHASES = [
@@ -1159,13 +1162,13 @@ function triggerPhase(e: Engine, idx: number) {
   const phase = PHASES[(idx + e.chapter - 1) % PHASES.length] ?? PHASES[0];
   // Phase reward: clearing the previous phase with enough kills earns
   // an extra talent choice.
-  if (e.phaseIdx >= 0 && e.kills - e.phaseKillsStart >= 30 && !e.over) {
+  if (e.phaseIdx >= 0 && e.kills - e.phaseKillsStart >= 20 && !e.over) {
     e.pendingLevels += 1;
     addFloater(e, W / 2, 150, "階段獎勵：三選一！", "#fde047", true);
   }
   e.phaseIdx = idx;
-  if (idx === 3) {
-    // Bounce enters the talent pool from phase 4 (late-game only).
+  if (idx === 4) {
+    // Bounce enters the talent pool from phase 5 (late-game only).
     addFloater(e, W / 2, 196, "後期天賦「彈跳」解鎖！三選一有機會出現（上限 3 次・傷害衰減）", "#fde047", true);
   }
   e.phaseName = phase.name;
@@ -1187,8 +1190,8 @@ function triggerPhase(e: Engine, idx: number) {
       seg.hp = Math.max(1, Math.round(seg.hp * hpMul));
       seg.maxHp = Math.max(seg.maxHp, seg.hp);
       if (kind === "demon") seg.demonTimer = 1 + done * 0.7;
-      if (kind === "chest") seg.chestUntil = e.time + 70;
-      if (kind === "curse") seg.curseUntil = e.time + 45;
+      if (kind === "chest") seg.chestUntil = e.time + 45;
+      if (kind === "curse") seg.curseUntil = e.time + 30;
       done += 1;
     }
     return done;
@@ -1500,7 +1503,7 @@ function castUlt(e: Engine, muted: boolean): boolean {
     // 星辰殞落: bombard the densest spot with a ~1/3-screen zone
     // (300x300 base). Frames 1-3 warn, frames 4-9 loop through
     // 8 multi-hit ticks of 2.1x attack (16.8x total — up from the old
-    // single 6.5x column, matching the CD 30 -> 50s raise). The
+    // single 6.5x column; CD 36s under compact pacing). The
     // ult-width talent adds +1 tick and +8% range per level instead
     // of +35% width, so the zone never swallows the whole field in
     // one pick; ult-damage stacks x1.7/layer and ult-CD -20%/layer
@@ -1648,8 +1651,8 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
   const dt = Math.max(0, Math.min(0.05, dtRaw)) * e.speedMul;
   e.time += dt;
   mutedGlobal = muted;
-  // ~50s phases: each one changes the enemy behaviour.
-  const phaseIdx = Math.floor(e.time / 50);
+  // ~30s phases: each one changes the enemy behaviour.
+  const phaseIdx = Math.floor(e.time / 30);
   if (phaseIdx !== e.phaseIdx) triggerPhase(e, phaseIdx);
   if (e.time >= e.comboUntil) e.combo = 0;
   // Priest shields top up over time; chest segments escape if ignored.
@@ -1704,10 +1707,11 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
     }
   }
   // Higher level = faster dragons: chapter base speed (chapterInfo)
-  // plus +1.35 per battle level gained this run, so the feed-in rate
-  // keeps pace with talent-driven kill rate instead of the dragon
-  // being eaten back and pinned at the spawn point.
-  const dragonSpeed = (info.speed + 0.9 * (e.battleLv - 1))
+  // plus +1.65 per battle level past Lv.2 (compact pacing; was +0.9
+  // from Lv.1). Back-loaded so a weak opening survives, but late
+  // feed-in keeps pace with the faster levelling / shorter cooldowns
+  // instead of the dragon being eaten back and pinned at spawn.
+  const dragonSpeed = (info.speed + 1.65 * Math.max(0, e.battleLv - 2))
     * (e.pet?.id === "gargoyle" ? 1 - petPower("gargoyle", e.pet.lv).slowPct / 100 : 1)
     * (e.phaseName === "疾風龍群" ? 1.28 : 1)
     * (e.time < e.curseHasteUntil ? 1.25 : 1)
@@ -2080,7 +2084,7 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
   if (e.cls === "mage" && e.build.hasSniper && e.time >= e.sniperReadyAt) {
     const front = e.segments.find((seg) => seg.alive && seg.s > 0 && seg.s < PATH_LEN);
     if (front) {
-      e.sniperReadyAt = e.time + 9 * Math.pow(0.8, e.build.sniperCdLv);
+      e.sniperReadyAt = e.time + (cls.extraSkill?.cooldown ?? 7) * Math.pow(0.8, e.build.sniperCdLv);
       e.dmgStats.extra.casts += 1;
       const pts: Array<{ x: number; y: number }> = [{ x: e.heroX, y: HERO_Y - 84 }];
       const hitIds = new Set<number>();
@@ -2122,7 +2126,7 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
     if (front) {
       const pt = pathPos(front.s);
       e.sniperAnim = { x: pt.x, y: pt.y, start: e.time, hitDone: false };
-      e.sniperReadyAt = e.time + 9 * Math.pow(0.8, e.build.sniperCdLv);
+      e.sniperReadyAt = e.time + (cls.extraSkill?.cooldown ?? 7) * Math.pow(0.8, e.build.sniperCdLv);
       e.dmgStats.extra.casts += 1;
     }
   }
@@ -4845,7 +4849,7 @@ export function App() {
               aria-label={`釋放技能 ${cls.skill2.name}`}
               onClick={fireSkill2}
               disabled={hud.skill2Cd > 0}
-              className={`absolute bottom-4 left-4 flex h-20 w-20 flex-col items-center justify-center rounded-full border-4 text-sm font-black shadow-lg ${
+              className={`absolute bottom-20 left-4 flex h-20 w-20 flex-col items-center justify-center rounded-full border-4 text-sm font-black shadow-lg ${
                 hud.skill2Cd <= 0
                   ? "animate-pulse border-emerald-300 bg-emerald-600 text-white"
                   : "border-slate-500 bg-slate-700/85 text-slate-300"
@@ -4861,7 +4865,7 @@ export function App() {
               aria-label={`釋放技能 ${cls.skill3.name}`}
               onClick={fireSkill3}
               disabled={hud.skill3Cd > 0}
-              className={`absolute bottom-28 left-4 flex h-16 w-16 flex-col items-center justify-center rounded-full border-4 text-xs font-black shadow-lg ${
+              className={`absolute bottom-44 left-4 flex h-16 w-16 flex-col items-center justify-center rounded-full border-4 text-xs font-black shadow-lg ${
                 hud.skill3Cd <= 0
                   ? "animate-pulse border-sky-300 bg-sky-600 text-white"
                   : "border-slate-500 bg-slate-700/85 text-slate-300"
@@ -4877,7 +4881,7 @@ export function App() {
               aria-label={`釋放大招 ${cls.ult.name}`}
               onClick={fireUlt}
               disabled={!ultReady}
-              className={`absolute bottom-4 right-4 flex h-20 w-20 flex-col items-center justify-center rounded-full border-4 text-sm font-black shadow-lg ${
+              className={`absolute bottom-20 right-4 flex h-20 w-20 flex-col items-center justify-center rounded-full border-4 text-sm font-black shadow-lg ${
                 ultReady
                   ? "animate-pulse border-yellow-300 bg-red-600 text-white"
                   : "border-slate-500 bg-slate-700/85 text-slate-300"
@@ -5132,7 +5136,7 @@ export function App() {
         </div>
       )}
 
-      <h1 className="mt-4 text-lg font-black">章節（一局約 5~6 分鐘）</h1>
+      <h1 className="mt-4 text-lg font-black">章節（一局約 3~4 分鐘）</h1>
       <div className="mt-2 grid grid-cols-4 gap-2">
         {chapterButtons.map((ch) => {
           const locked = ch > maxChapter;
@@ -5612,7 +5616,7 @@ export function App() {
           <section>
             <h3 className="font-black text-[var(--text)]">目標與操作</h3>
             <ul className="list-disc pl-5">
-              <li>拖動移動角色（鍵盤左右也可），自動朝上射擊；龍頭碰到防線就輸，清完所有龍獲勝。一局約 5~6 分鐘。章節越高、戰鬥等級越高，龍移動越快，後段血量也大幅變厚，不會被堵在出生點。</li>
+              <li>拖動移動角色（鍵盤左右也可），自動朝上射擊；龍頭碰到防線就輸，清完所有龍獲勝。一局約 3~4 分鐘，節奏緊湊：升等與技能冷卻都更快、階段事件約每 30 秒換一波、+/- 球更密；怪的血量沒有調弱（同擊殺數下反而更厚），龍速也會隨戰鬥等級漲，壓迫感拉滿但不會被堵在出生點。章節越高龍越快，後段血量大幅變厚，靠技能疊層打穿。</li>
               <li>多條單色龍依序進場，每條都有自己的頭、身、尾，顏色不相連。每段血量隨機波動，有低血段也有高血段，整體越後面越厚、同章總量維持平衡。打中間段會讓該龍前段後退，爭取時間。</li>
               <li>綠球 +1／+2、紅球 -1 掛在龍身上：打死那一段後球會往下掉，移動角色接住才生效——接住綠球本局攻擊增加，碰到紅球攻擊減少，躲開紅球就不扣；球落地沒接住就消失。攻擊加成有上限，不會無限膨脹。</li>
             </ul>
@@ -5621,7 +5625,7 @@ export function App() {
             <h3 className="font-black text-[var(--text)]">兩種天賦</h3>
             <ul className="list-disc pl-5">
               <li><b>基礎天賦（局外・永久）</b>：用★天賦星星升攻擊強化，每級初始攻擊 +14%，沒有減少冷卻。通關得天賦星星，首次通關最多，重打也有少量，失敗依擊殺給少量；寵物不用天賦星星，改用分開取得的🐾肉球幣（通關／重打／惡魔特殊關 x2／每 100 擊殺里程碑 🐾3）。</li>
-              <li><b>戰鬥天賦（局內・每局重選）</b>：打死一定數量升等（第一次 6 隻，之後越來越多），戰鬥暫停三選一，可重抽一次。一局約升 13 等。</li>
+              <li><b>戰鬥天賦（局內・每局重選）</b>：打死一定數量升等（第一次 5 隻，之後越來越多），戰鬥暫停三選一，可重抽一次。一局約升 13 等、三選一約 18 次。</li>
               <li>
                 卡片顏色看稀有度：
                 <span className="mx-1 inline-block h-3 w-3 rounded-sm border border-[#a97e1c] bg-[#4a3608] align-[-2px]" aria-hidden="true" />
@@ -5632,7 +5636,7 @@ export function App() {
                 <b className="text-emerald-300">綠色</b>——攻擊、射速、暴擊等一般屬性，最常出現。大招就算一直沒抽到，戰鬥 Lv.8 起也會保證出現在三選一裡。
               </li>
               <li>通用：多重（2／3／4 發，每發傷害遞減 100%／92%／85%／78%）、貫穿、攻擊 +25%、射速 +18%、暴擊 +12%。</li>
-              <li><b>彈跳（後期爽感）</b>：前期天賦池不出現，階段 4 後（或技能集結 6 層／擊殺 150）才稀有進池；上限 3 次，彈跳傷害依序衰減 70%／50%／35%，與貫穿共用每發最多額外命中 3 段，鋼鐵段擋下。後段血厚時負責整頁跳數字清小段，厚血段仍靠技能疊層集結。</li>
+              <li><b>彈跳（後期爽感）</b>：前期天賦池不出現，階段 5 後（或技能集結 6 層／擊殺 140）才稀有進池；上限 3 次，彈跳傷害依序衰減 70%／50%／35%，與貫穿共用每發最多額外命中 3 段，鋼鐵段擋下。後段血厚時負責整頁跳數字清小段，厚血段仍靠技能疊層集結。</li>
               <li>連攜質變：暴擊爆炸、擊殺連鎖閃電、磁吸接球（接綠球射速 +40%）、閃避護盾（躲紅球／火球得護盾＋怒氣）、技能命中返還冷卻、連殺狂潮（連殺 15+ 攻擊 +15%／射速 +25%）、背水一戰（龍頭逼近防線時全傷害 +35%）、接球狂熱（接綠球技能冷卻 -1.2 秒）。</li>
               <li>職業質變（每職業一張）：弓箭手獵風連珠（每 6 輪多 2 支側翼箭）、槍手彈藥鏈（每 5 輪多 2 發連射）、劍客劍心通明（劍氣每發橫掃 5 段）、法師元素共鳴（魔法彈命中分裂跳向鄰段 40%）。</li>
               <li>技能疊層與集結：技能傷害／範圍／冷卻可重複抽疊至 5 層；技能總層數計入集結——3 層技能傷害提升、6 層技能命中減速、9 層技能擊殺返還冷卻、12 層開技能觸發集結爆發（5 秒技能傷害 +60%）。後段血厚到普攻打不動，靠疊層集結逆轉；HUD 顯示技能戰力與集結進度。</li>
@@ -5642,14 +5646,14 @@ export function App() {
           <section>
             <h3 className="font-black text-[var(--text)]">四職業技能</h3>
             <ul className="list-disc pl-5">
-              <li><b>弓箭手</b>：箭雨（冷卻 12 秒，手動，怪物密集區持續降箭）；獵手標記（冷卻 16 秒，手動，標記前 6 段受傷 +50%、死亡爆炸）；大招暴風箭（冷卻 26 秒，腳下聚風、暴風向上全貫穿到畫面外，不論中間有幾條龍，整條直線上的龍段全部命中，點按鈕釋放）。</li>
-              <li><b>槍手</b>：基礎單一手槍；手榴彈（冷卻 10 秒，手動，扔向怪物最密集處，單發範圍高傷害）；閃光彈（冷卻 18 秒，手動，範圍暈眩停住 2.5 秒）；狙擊槍（冷卻 9 秒，自動，單一直線高傷害但很細）；大招飛行機器人（冷卻 34 秒，召喚兩台持續機槍掃射約 12 秒，砲彈命中小範圍濺射、濺射與直擊同傷）。</li>
-              <li><b>女法師</b>：普攻魔法彈；隕石術（冷卻 12 秒，手動，怪物密集處法陣預警後一顆大隕石墜落，範圍單發高傷害約 6 倍攻擊，強化加傷害與爆炸範圍）；冰霜新星（冷卻 16 秒，手動，範圍傷害＋減速 50% 持續 3 秒阻擋推進）；閃電鏈（冷卻 9 秒，自動，連鎖跳向附近 6 段、傷害逐跳衰減）；大招星辰殞落（冷卻 50 秒，怪物密集處法陣預警後約 1/3 螢幕星辰轟炸，8 段多段傷害、每段約 2.1 倍攻擊合計約 16.8 倍；強化加段數與範圍、冷卻天賦可縮短）。</li>
-              <li><b>修仙劍客</b>：基礎飛劍，抽到「飛劍強化」一次就變寬幅劍氣、每發橫掃 3 段（主目標全傷、另外兩段 15%→22%→30%），強化越多次橫幅越寬、第三次進化大劍氣，多重一樣分裂成多道劍氣（後期彈跳上限 3 次衰減／加傷害保留，唯一基礎進化）；萬劍訣（冷卻 12 秒，手動，天上持續降下大量飛劍）；御劍劍陣（冷卻 17 秒，手動，3~6 把飛劍結陣飛入戰場不規則斜向移動、碰牆反彈、碰牆第 3 次消散，每把劍碰到龍段各自斬擊扣血跳字、同一段被多把劍碰到就多次扣血，強化加劍數／範圍／速度／傷害但反彈次數不變，不圍繞主角）；大招天劍（冷卻 26 秒，腳下聚劍意、天劍向上全貫穿到畫面外，不論中間有幾條龍，整條直線上的龍段全部命中，高傷害）。</li>
+              <li><b>弓箭手</b>：箭雨（冷卻 9 秒，手動，怪物密集區持續降箭）；獵手標記（冷卻 12 秒，手動，標記前 6 段受傷 +50%、死亡爆炸）；大招暴風箭（冷卻 20 秒，腳下聚風、暴風向上全貫穿到畫面外，不論中間有幾條龍，整條直線上的龍段全部命中，點按鈕釋放）。</li>
+              <li><b>槍手</b>：基礎單一手槍；手榴彈（冷卻 8 秒，手動，扔向怪物最密集處，單發範圍高傷害）；閃光彈（冷卻 14 秒，手動，範圍暈眩停住 2.5 秒）；狙擊槍（冷卻 7 秒，自動，單一直線高傷害但很細）；大招飛行機器人（冷卻 26 秒，召喚兩台持續機槍掃射約 12 秒，砲彈命中小範圍濺射、濺射與直擊同傷）。</li>
+              <li><b>女法師</b>：普攻魔法彈；隕石術（冷卻 9 秒，手動，怪物密集處法陣預警後一顆大隕石墜落，範圍單發高傷害約 6 倍攻擊，強化加傷害與爆炸範圍）；冰霜新星（冷卻 12 秒，手動，範圍傷害＋減速 50% 持續 3 秒阻擋推進）；閃電鏈（冷卻 7 秒，自動，連鎖跳向附近 6 段、傷害逐跳衰減）；大招星辰殞落（冷卻 36 秒，怪物密集處法陣預警後約 1/3 螢幕星辰轟炸，8 段多段傷害、每段約 2.1 倍攻擊合計約 16.8 倍；強化加段數與範圍、冷卻天賦可縮短）。</li>
+              <li><b>修仙劍客</b>：基礎飛劍，抽到「飛劍強化」一次就變寬幅劍氣、每發橫掃 3 段（主目標全傷、另外兩段 15%→22%→30%），強化越多次橫幅越寬、第三次進化大劍氣，多重一樣分裂成多道劍氣（後期彈跳上限 3 次衰減／加傷害保留，唯一基礎進化）；萬劍訣（冷卻 9 秒，手動，天上持續降下大量飛劍）；御劍劍陣（冷卻 13 秒，手動，3~6 把飛劍結陣飛入戰場不規則斜向移動、碰牆反彈、碰牆第 3 次消散，每把劍碰到龍段各自斬擊扣血跳字、同一段被多把劍碰到就多次扣血，強化加劍數／範圍／速度／傷害但反彈次數不變，不圍繞主角）；大招天劍（冷卻 20 秒，腳下聚劍意、天劍向上全貫穿到畫面外，不論中間有幾條龍，整條直線上的龍段全部命中，高傷害）。</li>
             </ul>
           </section>
           <section>
-            <h3 className="font-black text-[var(--text)]">階段事件（約每 50 秒換一階段）</h3>
+            <h3 className="font-black text-[var(--text)]">階段事件（約每 30 秒換一階段）</h3>
             <ul className="list-disc pl-5">
               <li>疾風龍群⚡：龍速大幅提升、疾風段血較低；鋼鐵護衛🛡：鋼鐵段擋普通攻擊，留技能打；惡魔炮擊😈：火球頻繁，看紅線閃；寶箱龍🎁：限時打爆得三選一＋★3；分裂龍✂：打爆變兩小段加速；護盾祭司✨：給鄰段護盾，先集火祭司；精英龍王👑：血量 6 倍，打爆得三選一＋★5；詛咒龍段☠：限時打爆全場龍減速 3.5 秒，放著不管詛咒爆發全龍加速 8 秒。階段擊殺達標另有階段獎勵三選一，連殺有計數。</li>
               <li>惡魔特殊關：正式章節不會再隨機出現惡魔關；改為主畫面章節下方的主動挑戰入口（通關第 1 章後解鎖），以目前已通關的最高章強度開打，先跳 WARNING、地獄背景、約四分之一龍段惡魔化（血量 1.5 倍、火球頻繁），獎勵天賦星星與肉球幣 x2，失敗不影響正式進度、通關也不推進章節。</li>
@@ -5671,7 +5675,7 @@ export function App() {
           </section>
           <section>
             <h3 className="font-black text-[var(--text)]">存檔</h3>
-            <p>天賦星星、肉球幣、基礎天賦、通關章節、所選職業與寵物（等級＋上場選擇）自動存在瀏覽器的 localStorage，重開接續（每台裝置／每個瀏覽器各自一份，清除瀏覽資料會一起清掉）。戰鬥中天賦每局重新選。</p>
+            <p>天賦星星、肉球幣、基礎天賦、通關章節、所選職業與寵物（等級＋上場選擇）自動存檔（本機＋雲端），重開接續。戰鬥中天賦每局重新選。遊玩不耗 token。</p>
           </section>
         </div>
       </details>

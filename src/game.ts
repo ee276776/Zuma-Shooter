@@ -40,17 +40,17 @@ export const CLASSES: Record<ClassId, ClassInfo> = {
     skill2: {
       name: "箭雨",
       desc: "手動釋放：在怪物最密集的區域降下箭雨，持續數秒範圍傷害",
-      cooldown: 12,
+      cooldown: 9,
     },
     skill3: {
       name: "獵手標記",
       desc: "手動釋放：標記最前方 6 段 6 秒，受傷 +50%，被標記者死亡時爆炸波及鄰段",
-      cooldown: 16,
+      cooldown: 12,
     },
     ult: {
       name: "暴風箭",
       desc: "手動釋放：腳下聚風成暴，向上全貫穿到畫面外——不論中間有幾條龍，整條直線上的龍段全部命中，巨額傷害",
-      cooldown: 26,
+      cooldown: 20,
     },
   },
   gunner: {
@@ -66,22 +66,22 @@ export const CLASSES: Record<ClassId, ClassInfo> = {
     skill2: {
       name: "手榴彈",
       desc: "手動釋放：朝怪物最密集處扔一顆手榴彈，單發範圍高傷害（不是持續範圍）",
-      cooldown: 10,
+      cooldown: 8,
     },
     extraSkill: {
       name: "狙擊槍",
       desc: "自動架起狙擊槍，單一直線高傷害，但彈道很細",
-      cooldown: 9,
+      cooldown: 7,
     },
     skill3: {
       name: "閃光彈",
       desc: "手動釋放：朝怪物最密集處丟閃光彈，範圍內龍段暈眩停住 2.5 秒並受傷",
-      cooldown: 18,
+      cooldown: 14,
     },
     ult: {
       name: "飛行機器人",
       desc: "手動釋放：召喚兩台飛行機器人，持續一段時間機槍掃射；砲彈命中時小範圍濺射，濺射傷害與直擊相同",
-      cooldown: 34,
+      cooldown: 26,
     },
   },
   swordsman: {
@@ -98,17 +98,17 @@ export const CLASSES: Record<ClassId, ClassInfo> = {
     skill2: {
       name: "萬劍訣",
       desc: "手動釋放：在怪物最密集的區域降下大量飛劍，持續範圍傷害（類似箭雨）",
-      cooldown: 12,
+      cooldown: 9,
     },
     skill3: {
       name: "御劍劍陣",
       desc: "手動釋放：3 把飛劍結成劍陣飛入戰場，不規則斜向移動、碰牆反彈，碰牆第 3 次消散；每把劍碰到龍段各自斬擊扣血跳字，同一段被多把劍碰到就多次扣血，不圍繞主角。強化增加劍數（最多 6 把）、劍陣範圍、移動與旋轉速度（反彈次數不變）",
-      cooldown: 17,
+      cooldown: 13,
     },
     ult: {
       name: "天劍",
       desc: "手動釋放：腳下聚劍意，天劍向上全貫穿到畫面外——不論中間有幾條龍，整條直線上的龍段全部命中，高傷害（類似暴風箭）",
-      cooldown: 26,
+      cooldown: 20,
     },
   },
   mage: {
@@ -124,22 +124,22 @@ export const CLASSES: Record<ClassId, ClassInfo> = {
     skill2: {
       name: "隕石術",
       desc: "手動釋放：在怪物最密集處出現法陣預警，隨後一顆大隕石墜落爆炸，範圍內每段單發高傷害（約 6 倍攻擊）；強化可加單發傷害與爆炸半徑、縮短冷卻",
-      cooldown: 12,
+      cooldown: 9,
     },
     extraSkill: {
       name: "閃電鏈",
       desc: "自動釋放閃電鏈，連鎖跳向附近 6 段，傷害逐跳衰減",
-      cooldown: 9,
+      cooldown: 7,
     },
     skill3: {
       name: "冰霜新星",
       desc: "手動釋放：在怪物最密集處爆發冰霜新星，範圍傷害並使龍段減速 50% 持續 3 秒",
-      cooldown: 16,
+      cooldown: 12,
     },
     ult: {
       name: "星辰殞落",
       desc: "手動釋放：在怪物最密集處出現法陣預警，隨後星辰轟炸約 1/3 螢幕範圍，8 段多段傷害（每段約 2.1 倍攻擊、合計約 16.8 倍，每段各自跳字）；強化加段數與範圍，冷卻天賦可縮短",
-      cooldown: 50,
+      cooldown: 36,
     },
   },
 };
@@ -159,7 +159,7 @@ export function baseAttackCost(lv: number): number {
 // --------------------------------------------------------------- chapters
 export interface ChapterInfo {
   chapter: number;
-  /** Total dragon segments in the long chain (~5 minute run). */
+  /** Total dragon segments in the long chain (~3.5 minute run). */
   segments: number;
   /** HP of the first segment; HP ramps up along the chain. */
   baseHp: number;
@@ -175,17 +175,24 @@ export function chapterInfo(chapter: number): ChapterInfo {
   const ch = Math.max(1, chapter);
   return {
     chapter: ch,
-    // ~330 segments in ch1: with the old 430 the chain's feed-in time
-    // alone (chain length / dragon speed) locked a run at ~9.5 minutes
-    // and the head got eaten back to the spawn point ("堵出生點").
-    segments: Math.min(330, 238 + ch * 10),
+    // Compact pacing (2026-12-31, "雷電感" trial): fewer segments so a
+    // run lands ~3.5min, but per-segment HP is NOT weakened (see
+    // segmentHp: exponent 40 -> 44) and dragon speed/feed rises with
+    // battle level, so faster levelling does not pin the head at the
+    // spawn point. Old pacing for rollback: segments
+    // Math.min(330, 238 + ch * 10), speed Math.min(29, 23.5 + ch * 0.8)
+    // with +0.9/battle level, killsForLevel 6 + 3lv, 50s phases,
+    // HP exponent 40, head start s=780, orbs every 18/26.
+    segments: Math.min(288, 207 + ch * 9),
     // Linear HP growth matching the linear base-talent multiplier, so
     // higher chapters stay clearable with the stars they award.
-    baseHp: Math.round(119 * (1 + 0.1 * (ch - 1))),
-    // Higher chapter = faster dragons (plus an in-run ramp per battle
-    // level in stepEngine): feed rate must keep up with kill rate or
-    // the dragon gets pinned at the spawn point.
-    speed: Math.min(29, 23.5 + ch * 0.8),
+    baseHp: Math.round(124 * (1 + 0.1 * (ch - 1))), // compact pacing: 119 -> 124, monsters thicker, not weaker
+    // Higher chapter = faster dragons; in-run the speed also ramps
+    // +1.65 per battle level past Lv.2 (stepEngine), back-loaded so a
+    // weak opening is not crushed but late feed keeps up with the
+    // faster levelling / shorter cooldowns instead of the head being
+    // eaten back to the spawn point.
+    speed: Math.min(40, 28.5 + ch * 1.1),
     firstClearStars: 26 + ch * 6,
     replayStars: 8 + ch,
     firstClearPetCoins: 26 + ch * 6,
@@ -194,20 +201,21 @@ export function chapterInfo(chapter: number): ChapterInfo {
 }
 
 /** HP of segment `index` (0 = head): exponential along the chain,
- *  baseHp * 40^t. Front is softer than the old polynomial (t=0.15:
- *  1.8x vs 2.0x) so early clearing feels good; mid is comparable
- *  (t=0.5: ~6.3x); late jumps in multiples (t=0.75: ~15.9x, tail 40x,
- *  ~4.8K in ch1) on the same scale as stacked-skill damage growth
- *  (skill layers 1.55-1.7x each, set multiplier, burst window), so
- *  late HP visibly grows with your skill damage instead of +100.
- *  Basic attack alone stalls late; a stacked build bursts through.
- *  Monster HP is x4/3 overall (+1/3) to match the greatly buffed
- *  pets: analytic sim keeps clear time within ~±10% at typical pet
- *  levels, with Lv.18/30 ultimates as the earned speedup. */
+ *  baseHp * 44^t (compact pacing: exponent raised from 40, segment
+ *  count cut instead). The head segment is unchanged and at any given
+ *  kill count the segment in front of you is THICKER than before
+ *  (ch1 kill 100: ~922 HP vs ~703; tail ~7.0K vs ~6.3K) — the run is
+ *  shorter because there are fewer segments and you level / cast
+ *  faster, not because monsters got weaker, so the head is not eaten
+ *  back to the spawn point. Late HP still jumps in multiples on the
+ *  same scale as stacked-skill damage growth (skill layers
+ *  1.65-1.7x each, set multiplier, burst window): basic attack alone
+ *  stalls late, a stacked build bursts through. Monster HP keeps the
+ *  x4/3 overall (+1/3) matching the greatly buffed pets. */
 export function segmentHp(chapter: number, index: number, total: number): number {
   const info = chapterInfo(chapter);
   const t = total <= 1 ? 0 : index / (total - 1);
-  return Math.round(info.baseHp * Math.pow(40, t) * (4 / 3));
+  return Math.round(info.baseHp * Math.pow(44, t) * (4 / 3));
 }
 
 // ---------------------------------------------------------- battle talents
@@ -283,10 +291,13 @@ export function freshBuild(): BattleBuild {
   };
 }
 
-/** Kills needed to go from battle level `lv` to lv+1. Early levels come
- *  fast so the build starts forming in the first minute. */
+/** Kills needed to go from battle level `lv` to lv+1. Compact
+ *  pacing: first pick at 5 kills, Lv.10 by ~124 kills (was 162), so
+ *  the build forms early and 3-choice picks land roughly every
+ *  15-20s; total picks per run stay similar (~18) because the chain
+ *  is shorter. Dragon speed/HP above are tuned against this curve. */
 export function killsForLevel(lv: number): number {
-  return 6 + lv * 3;
+  return Math.round(5 + lv * 2.2);
 }
 
 export type TalentId =
@@ -352,7 +363,7 @@ export const RARITY_WEIGHT: Record<TalentRarity, number> = {
 // one pick doubled basic damage, and multi 4 + bounce 3 + pierce 3
 // stacked multiplicatively to 24.85x a single hit per volley, pinning
 // the dragon at spawn. It is now a late-game treat instead: it only
-// enters the pool in the back half of a run (phase 4+, skill-set
+// enters the pool in the back half of a run (phase 5+, skill-set
 // level 6+, or 150 kills), draws rarely, caps at 3 bounces, and each
 // bounce hit decays. Bounce and pierce also share one extra-hit
 // budget per projectile, so multi + bounce + pierce can never
@@ -365,12 +376,12 @@ export const BOUNCE_MAX = 3;
 export const BOUNCE_DECAY = [0.7, 0.5, 0.35];
 /** Shared bounce+pierce extra-hit budget per projectile. */
 export const EXTRA_HIT_CAP = 3;
-export const BOUNCE_UNLOCK_PHASE = 4;
+export const BOUNCE_UNLOCK_PHASE = 5;
 export const BOUNCE_UNLOCK_SKILL_LV = 6;
-export const BOUNCE_UNLOCK_KILLS = 150;
+export const BOUNCE_UNLOCK_KILLS = 140;
 
 export interface TalentContext {
-  /** 1-indexed phase number (a new phase every ~50s). */
+  /** 1-indexed phase number (a new phase every ~30s). */
   phase?: number;
   /** Total stacked skill levels （技能集結）. */
   skillLv?: number;
@@ -542,7 +553,7 @@ export function availableTalents(
       "skill2cd",
       `${cls.skill2.name}・冷卻`,
       cls.id === "mage"
-        ? `隕石術冷卻 -18%（${sec(12 * Math.pow(0.82, build.skill2CdLv))} 秒 → ${sec(12 * Math.pow(0.82, build.skill2CdLv + 1))} 秒）`
+        ? `隕石術冷卻 -18%（${sec(9 * Math.pow(0.82, build.skill2CdLv))} 秒 → ${sec(9 * Math.pow(0.82, build.skill2CdLv + 1))} 秒）`
         : `${cls.skill2.name}冷卻 -18%`,
       "技能加強",
       "blue",
@@ -554,7 +565,7 @@ export function availableTalents(
   } else {
     // Mage 星辰殞落 numbers mirror the engine: 2.1x attack per tick,
     // 8 ticks base (+1 per ult-width layer), x1.7/damage layer,
-    // ~1/3-screen zone (+8% range/width layer), CD 50s x0.8/CD layer.
+    // ~1/3-screen zone (+8% range/width layer), CD 36s x0.8/CD layer.
     const starTicks = 8 + build.ultWidthLv;
     const starTickMul = (dmgLv: number) => 2.1 * Math.pow(1.7, dmgLv);
     push(
@@ -585,7 +596,7 @@ export function availableTalents(
       "ultcd",
       `${cls.ult.name}・冷卻`,
       cls.id === "mage"
-        ? `星辰殞落冷卻 -20%（${sec(50 * Math.pow(0.8, build.ultCdLv))} 秒 → ${sec(50 * Math.pow(0.8, build.ultCdLv + 1))} 秒）`
+        ? `星辰殞落冷卻 -20%（${sec(36 * Math.pow(0.8, build.ultCdLv))} 秒 → ${sec(36 * Math.pow(0.8, build.ultCdLv + 1))} 秒）`
         : `${cls.ult.name}冷卻 -20%`,
       "大招加強",
       "blue",
