@@ -15,6 +15,10 @@ import {
   PETS,
   PET_IDS,
   PET_MAX_LV,
+  petCoinReward,
+  petCoinsForClearedChapters,
+  petInvestmentTotal,
+  petLevelRefund,
   petPower,
   petStage,
   petUpgradeCost,
@@ -32,7 +36,12 @@ import {
 
 // ------------------------------------------------------------------- save
 interface SaveData {
+  /** Talent stars: only buy 基礎天賦. Pets never spend these. */
   stars: number;
+  /** 肉球幣： pet-only currency, earned separately from talent stars. */
+  petCoins: number;
+  /** One-time currency-split migration notice (dismissed -> null). */
+  petMigration?: { refundStars: number; grantedCoins: number } | null;
   baseAttackLv: number;
   clearedChapter: number;
   selectedClass: ClassId;
@@ -69,6 +78,7 @@ function normalizeEquipped(raw: unknown, pets: Record<PetId, number>): PetId | n
 const SAVE_KEY = "zu-ma-zhi-ye-ban-save-v1";
 const DEFAULT_SAVE: SaveData = {
   stars: 0,
+  petCoins: 0,
   baseAttackLv: 0,
   clearedChapter: 0,
   selectedClass: "archer",
@@ -77,26 +87,49 @@ const DEFAULT_SAVE: SaveData = {
   equippedPet: "guineaPig", // free starter pet takes the field by default
   updatedAt: 0,
 };
+/** Normalise any stored save. Pre-split saves have no petCoins: they
+ *  paid for pet unlocks/upgrades in talent stars, so refund that whole
+ *  amount back to talent stars and back-pay 肉球幣 for every chapter
+ *  already cleared. Pets keep their unlock and level either way. */
+function normalizeSave(parsed: Partial<SaveData>): SaveData {
+  const pets = normalizePets(parsed.pets);
+  const clearedChapter = Math.max(0, Math.floor(parsed.clearedChapter ?? 0));
+  let stars = Math.max(0, Math.floor(parsed.stars ?? 0));
+  let petCoins = 0;
+  let petMigration = parsed.petMigration ?? null;
+  if (typeof parsed.petCoins === "number" && Number.isFinite(parsed.petCoins)) {
+    petCoins = Math.max(0, Math.floor(parsed.petCoins));
+  } else {
+    const refundStars = petInvestmentTotal(pets);
+    const grantedCoins = petCoinsForClearedChapters(clearedChapter);
+    stars += refundStars;
+    petCoins = grantedCoins;
+    petMigration = refundStars > 0 || grantedCoins > 0
+      ? { refundStars, grantedCoins }
+      : null;
+  }
+  return {
+    stars,
+    petCoins,
+    petMigration,
+    baseAttackLv: Math.min(BASE_ATTACK_MAX, Math.max(0, Math.floor(parsed.baseAttackLv ?? 0))),
+    clearedChapter,
+    selectedClass:
+      parsed.selectedClass === "gunner" || parsed.selectedClass === "swordsman"
+        || parsed.selectedClass === "mage"
+        ? parsed.selectedClass
+        : "archer",
+    muted: parsed.muted === true,
+    pets,
+    equippedPet: normalizeEquipped(parsed.equippedPet, pets),
+    updatedAt: Math.max(0, Math.floor(parsed.updatedAt ?? 0)),
+  };
+}
 function loadLocalSave(): SaveData {
   try {
     const raw = window.localStorage.getItem(SAVE_KEY);
     if (!raw) return DEFAULT_SAVE;
-    const parsed = JSON.parse(raw) as Partial<SaveData>;
-    const pets = normalizePets(parsed.pets);
-    return {
-      stars: Math.max(0, Math.floor(parsed.stars ?? 0)),
-      baseAttackLv: Math.min(BASE_ATTACK_MAX, Math.max(0, Math.floor(parsed.baseAttackLv ?? 0))),
-      clearedChapter: Math.max(0, Math.floor(parsed.clearedChapter ?? 0)),
-      selectedClass:
-        parsed.selectedClass === "gunner" || parsed.selectedClass === "swordsman"
-          || parsed.selectedClass === "mage"
-          ? parsed.selectedClass
-          : "archer",
-      muted: parsed.muted === true,
-      pets,
-      equippedPet: normalizeEquipped(parsed.equippedPet, pets),
-      updatedAt: Math.max(0, Math.floor(parsed.updatedAt ?? 0)),
-    };
+    return normalizeSave(JSON.parse(raw) as Partial<SaveData>);
   } catch {
     return DEFAULT_SAVE;
   }
@@ -141,6 +174,8 @@ function notifyArtArrived() {
 let gunnerShotUrl = "";
 let swordsmanSlashUrl = "";
 let petsUrl = "";
+let petsUltUrl = "";
+let fireDragonUltUrl = "";
 let rockGiantUrl = "";
 let guineaPigUrl = "";
 function loadAsset(chunk: Promise<{ default: string }>, apply: (url: string) => void) {
@@ -216,14 +251,14 @@ const ULT_PIERCE_FRAME = 5; // Frame 06 貫穿天際 / 劍光貫穿: damage land
 //   fire (Frames 03-07, looped in sync with the shots) -> cooldown
 //   smoke -> idle.
 const grenadeFramesImg = new Image();
-const sniperFramesImg = new Image();
-const robotFramesImg = new Image();
 loadAsset(import("./assets/grenade-frames"), (url) => {
   grenadeFramesImg.src = url;
 });
+const sniperFramesImg = new Image();
 loadAsset(import("./assets/sniper-frames"), (url) => {
   sniperFramesImg.src = url;
 });
+const robotFramesImg = new Image();
 loadAsset(import("./assets/robot-frames"), (url) => {
   robotFramesImg.src = url;
 });
@@ -260,6 +295,25 @@ const PET_COL: Record<PetId, number> = {
   fireDragon: 0, thunderBird: 1, flowerFairy: 2,
   gargoyle: 3, robot: 4, owl: 5,
   rockGiant: -1, // separate atlas below
+};
+// 五寵究極體／超究極體 atlas cut from the user's sheet
+// (8286_3_4roz.png: columns 雷鳥/花精靈/石像鬼/小機器人/貓頭鷹；
+// top 3 rows = Lv.18 究極體 front/back/side, bottom 3 rows = Lv.30
+// 超究極體 front/back/side; normal form keeps pets.png above).
+// 224x126 cells, white background flood-keyed with a pale-glow alpha
+// ramp so auras read as translucent light on the dark field, frames
+// bottom-aligned like pets.png. Menu shows the front row, battle
+// idles on the back row and casts with the single side frame.
+const petsUltImg = new Image();
+loadAsset(import("./assets/pets-ult"), (url) => {
+  petsUltUrl = url;
+  petsUltImg.src = url;
+  notifyArtArrived();
+});
+const PET_ULT_CELL_W = 224;
+const PET_ULT_CELL_H = 126;
+const PET_ULT_COL: Partial<Record<PetId, number>> = {
+  thunderBird: 0, flowerFairy: 1, gargoyle: 2, robot: 3, owl: 4,
 };
 // 岩石巨人 from the user's 6-frame vertical sheet （正面選單 / 背面待機 /
 // 舉石 / 投石 / 投石衝擊 / 收招）, cut into one row of 314x188 cells with
@@ -300,6 +354,31 @@ const GUINEA_MAX_X = 288; // skill buttons, so she never hides behind one
 // hero may overlap it and the pet stays exactly as it was.
 const PET_STATION_X = 338;
 const PET_STATION_Y = 460;
+// 小火龍究極體 (Lv.18+; Lv.30 超究極體 same art, drawn bigger with a
+// stronger flame aura): the right column of the user's evolution sheet
+// （正面選單 / 背面待機 / 側面蓄力 / 噴火 x2 / 收招）, cut into one column
+// of 300x170 cells in the same row order as pets.png so menu and battle
+// swap atlases by level with no other code path. White background
+// flood-keyed + near-white alpha ramp (wing gaps go transparent
+// instead of grey blobs; the fireball core reads as a vortex eye).
+const fireDragonUltImg = new Image();
+loadAsset(import("./assets/fire-dragon-ult"), (url) => {
+  fireDragonUltUrl = url;
+  fireDragonUltImg.src = url;
+  notifyArtArrived();
+});
+const FIRE_ULT_CELL_W = 300;
+const FIRE_ULT_CELL_H = 170;
+// 火焰激光柱： the user's 12-frame pillar sheet (4x3: eruption x3 ->
+// full pillar x6 -> collapse/smoke x3), cut into 180x320 cells. The
+// top edge is not flood-seeded so the pale pillar core that opens at
+// the top of full-height frames is not eaten.
+const fireLaserImg = new Image();
+loadAsset(import("./assets/fire-laser"), (url) => {
+  fireLaserImg.src = url;
+});
+const LASER_CELL_W = 180;
+const LASER_CELL_H = 320;
 
 // Dragon atlas cut from the user's gridded five-colour dragon sheet
 // (jade / ice / flame / thunder / gold), one 176px cell per sprite,
@@ -589,6 +668,20 @@ interface Engine {
   /** Rock giant's thrown boulder in flight; damage lands on impact. */
   petRock: { fromX: number; fromY: number; x: number; y: number; at: number; mul: number; radius: number; slowDur: number } | null;
   petFx: PetFx[];
+  /** Basic-move counter toward the Lv.18+ advanced skill: 小火龍
+   *  sprays before 火焰激光 (replaces the action after every 4),
+   *  貓頭鷹 dives before 月夜增益， 小機器人 refunds before 超頻校準，
+   *  岩石巨人 throws before 大地守護. */
+  petSkillCount: number;
+  /** Timer-based 進階輔助技能 (花精靈繁花祝福 / 石像鬼石化凝視,
+   *  Lv.18+): countdown to the next cast. petUltUntil is the active
+   *  buff expiry shared by 繁花祝福 (aura factor) and 貓頭鷹月夜增益
+   *  (attack/crit window, triggered after every 4 dives). */
+  petUltTimer: number;
+  petUltUntil: number;
+  /** 小火龍火焰激光 pillar: stands 3s at (x, y), ticking once per
+   *  second (cast / +1s / +2s) down its column; mul growth-scaled. */
+  petLaser: { x: number; y: number; start: number; ticksDone: number; mul: number; halfW: number } | null;
   /** Battle cast animation window (rows 2-5 of the pet atlas). */
   petAnimStart: number;
   petAnimUntil: number;
@@ -748,7 +841,8 @@ function createEngine(
     over: null, dmgStats: freshDamageStats(), shake: 0, lastShotSound: 0,
     retreatDisarmed: new Set(),
     pet, petTimer: 1.2, petAuxTimer: 5, petFace: -1, petRock: null,
-    petFx: [], petAnimStart: 0, petAnimUntil: 0,
+    petFx: [], petSkillCount: 0, petUltTimer: 10, petUltUntil: 0, petLaser: null,
+    petAnimStart: 0, petAnimUntil: 0,
     petX: 148, petTargetX: GUINEA_MAX_X, petMode: "run", petModeTimer: 0,
   };
 }
@@ -798,14 +892,30 @@ function petCastAnim(e: Engine, dur: number): void {
   e.petAnimStart = e.time;
   e.petAnimUntil = e.time + dur;
 }
+/** 花精靈進階輔助技能繁花祝福 (Lv.18+): while active her aura
+ *  percentages are multiplied by ultMul. 1 for every other pet /
+ *  outside the window. */
+function petAuraFactor(e: Engine): number {
+  if (e.pet?.id !== "flowerFairy" || e.time >= e.petUltUntil) return 1;
+  return petPower("flowerFairy", e.pet.lv).ultMul || 1;
+}
+/** 貓頭鷹進階輔助技能月夜增益 (Lv.18+): attack +% / crit +% while the
+ *  window opened by every 4th dive is active. Zero otherwise. */
+function owlBuff(e: Engine): { atkPct: number; critPct: number } {
+  if (e.pet?.id !== "owl" || e.time >= e.petUltUntil) return { atkPct: 0, critPct: 0 };
+  const pw = petPower("owl", e.pet.lv);
+  return { atkPct: pw.ultMul, critPct: pw.ultCount };
+}
 function currentAttack(e: Engine): number {
   const cls = CLASSES[e.cls];
   const raw = cls.attack * baseAttackMultiplier(e.baseAttackLv) + e.runBonus * 1.75; // +- orb bonus scaled with HP
   let mul = e.build.attackMul * (e.time < e.rageUntil ? 1.2 : 1);
   // 花精靈／天竺鼠LULU 光環： attack up for the whole run.
   if (e.pet?.id === "flowerFairy" || e.pet?.id === "guineaPig") {
-    mul *= 1 + petPower(e.pet.id, e.pet.lv).atkPct / 100;
+    mul *= 1 + (petPower(e.pet.id, e.pet.lv).atkPct * petAuraFactor(e)) / 100;
   }
+  // 貓頭鷹月夜增益 window: attack up while it lasts.
+  mul *= 1 + owlBuff(e).atkPct / 100;
   // 連攜・連殺狂潮 / 背水一戰： streak and danger both raise damage.
   if (e.build.comboSurge && e.combo >= 15) mul *= 1.15;
   if (e.build.lastStand) {
@@ -830,6 +940,20 @@ function skillSetMul(e: Engine): number {
   if (lv >= 3) mul += 0.25; // 集結3: skill damage up
   if (e.time < e.burstUntil) mul *= 1.6; // 集結12 burst window
   return mul;
+}
+/** Pet damage growth: pets hit for a multiple of current attack, but
+ *  skills also gain 1.75x + set multiplier + per-layer stacking and
+ *  basic gains multi-shot / fire rate, so a flat multiple falls behind
+ *  and tickles late-game tails. This factor tracks that in-run build
+ *  growth (skill layers, projectiles, fire rate) plus chapter, keeping
+ *  attack pets around a tenth-plus of total damage and balanced pets
+ *  a bit under that, early through late. */
+function petGrowthMul(e: Engine): number {
+  const build = (1 + 0.08 * skillLevels(e))
+    * (1 + 0.14 * Math.max(0, e.build.projectiles - 1))
+    * Math.sqrt(Math.max(1, e.build.fireRateMul));
+  const chapter = 1 + 0.05 * Math.max(0, e.chapter - 1);
+  return Math.min(6, build * chapter);
 }
 function maybeBurstWindow(e: Engine) {
   if (skillLevels(e) >= 12 && e.time >= e.burstUntil) {
@@ -947,7 +1071,7 @@ const PHASES = [
   { id: "swift", name: "疾風龍群", desc: "龍速大幅提升、疾風段血量較低：站位要跟上，別被推到防線" },
   { id: "steel", name: "鋼鐵護衛", desc: "鋼鐵段擋普通攻擊：留技能打它，或換打旁邊的段" },
   { id: "demon", name: "惡魔炮擊", desc: "惡魔段頻繁射火球：看紅線閃躲，被打中攻擊遞減" },
-  { id: "chest", name: "寶箱龍", desc: "限時打爆金色寶箱段：獎勵三選一＋星星，逾時逃走" },
+  { id: "chest", name: "寶箱龍", desc: "限時打爆金色寶箱段：獎勵三選一＋天賦星星，逾時逃走" },
   { id: "splitter", name: "分裂龍", desc: "紫色分裂段打爆變兩小段加速：留範圍技能清小段" },
   { id: "priest", name: "護盾祭司", desc: "祭司段給鄰段護盾：先集火祭司，否則鄰段打不動" },
   { id: "elite", name: "精英龍王", desc: "👑 精英龍王段血量 6 倍：打爆得三選一＋★5，留大招集火" },
@@ -1022,10 +1146,10 @@ function damageSegment(
     dmg *= 1.75 * skillSetMul(e); // 集結 / burst window stay with the skill
     if (skillLevels(e) >= 6) seg.slowUntil = Math.max(seg.slowUntil, e.time + 0.8);
   }
-  if (seg.kind === "steel" && !opts.skill) dmg *= 0.25;
+  if (seg.kind === "steel" && !opts.skill) dmg *= source === "pet" ? 0.6 : 0.25; // pets bite steel better than basic shots
   const marked = e.time < seg.markedUntil;
   if (marked) dmg *= 1.5; // 獵手標記
-  const crit = !opts.skill && Math.random() < e.build.critChance;
+  const crit = !opts.skill && Math.random() < e.build.critChance + owlBuff(e).critPct / 100; // +月夜增益 crit window
   if (crit) dmg *= 2;
   const pos = pathPos(seg.s);
   // Damage meter: count effective damage only (shield absorbed + HP
@@ -1044,7 +1168,7 @@ function damageSegment(
     // is credited to the pet row (its fire-rate share is not, so the
     // row understates it slightly rather than double-counting).
     if ((e.pet?.id === "flowerFairy" || e.pet?.id === "guineaPig") && source !== "pet") {
-      const auraMul = 1 + petPower(e.pet.id, e.pet.lv).atkPct / 100;
+      const auraMul = 1 + (petPower(e.pet.id, e.pet.lv).atkPct * petAuraFactor(e)) / 100;
       const share = rest * (1 - 1 / auraMul);
       e.dmgStats.pet.damage += share;
       rest -= share;
@@ -1074,7 +1198,7 @@ function damageSegment(
     (opts.hitPos?.x ?? pos.x) + (Math.random() * 16 - 8),
     (opts.hitPos?.y ?? pos.y) - 18,
     crit ? `${fmtNum(dmg)}!` : fmtNum(dmg),
-    crit ? "#fde047" : seg.kind === "steel" && !opts.skill ? "#cbd5e1" : "#ffffff",
+    crit ? "#fde047" : source === "pet" && e.pet ? PETS[e.pet.id].color : seg.kind === "steel" && !opts.skill ? "#cbd5e1" : "#ffffff",
     crit,
   );
   // 連攜・技能返還: skill hits refund other cooldowns (capped per window).
@@ -1639,7 +1763,7 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
     if (e.fireTimer <= 0) {
       const rate = cls.fireRate * e.build.fireRateMul
         * (e.pet?.id === "flowerFairy" || e.pet?.id === "guineaPig"
-          ? 1 + petPower(e.pet.id, e.pet.lv).ratePct / 100 : 1)
+          ? 1 + (petPower(e.pet.id, e.pet.lv).ratePct * petAuraFactor(e)) / 100 : 1)
         * (e.time < e.catchBuffUntil ? 1.4 : 1)
         * (e.build.comboSurge && e.combo >= 15 ? 1.25 : 1);
       e.fireTimer = 1 / rate;
@@ -2099,9 +2223,9 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
   // runs the bottom lane instead), auto-attacks / buffs on its own
   // timer, cast art flipped toward the dragon. Attack pets aim at the
   // front / densest part already on the
-  // path (s > 320 preferred), never the not-yet-entered tail, and pet
-  // DPS is a modest share of basic DPS, so the dragon is helped back
-  // but never pinned at the spawn point.
+  // path (s > 320 preferred), never the not-yet-entered tail. Pet
+  // damage scales with petGrowthMul so it keeps a real share of total
+  // damage late, without pinning the dragon at the spawn point.
   if (e.pet) {
     const pet = e.pet;
     const power = petPower(pet.id, pet.lv);
@@ -2122,9 +2246,35 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
         const pos = pathPos(seg.s);
         if (Math.hypot(pos.x - rock.x, pos.y - rock.y) <= rock.radius + SEG_R) {
           seg.slowUntil = Math.max(seg.slowUntil, e.time + rock.slowDur);
-          damageSegment(e, seg, atk * rock.mul, { source: "pet" });
+          damageSegment(e, seg, atk * rock.mul, { source: "pet" }); // rock.mul already growth-scaled at throw time
         }
       }
+    }
+    // 火焰激光 pillar ticks: stands 3 seconds, one damage tick per
+    // second (at cast, +1s, +2s) down the whole column above its base
+    // ring — dragons that walk into the pillar between ticks get hit
+    // by the next one. All damage lands on the pet row.
+    if (e.petLaser) {
+      const laser = e.petLaser;
+      while (laser.ticksDone < 3 && e.time >= laser.start + laser.ticksDone) {
+        laser.ticksDone += 1;
+        burst(e, laser.x, laser.y, "#fb923c", 30);
+        burst(e, laser.x, laser.y - 120, "#fde68a", 16);
+        burst(e, laser.x, laser.y - 240, "#f97316", 12);
+        e.shake = Math.max(e.shake, 0.16);
+        if (!muted) beep(180, 0.3, "sawtooth", 0.06, 60);
+        for (const seg of [...e.segments]) {
+          if (!seg.alive || seg.s <= 0) continue;
+          const pos = pathPos(seg.s);
+          const inColumn = Math.abs(pos.x - laser.x) <= laser.halfW + SEG_R * 0.6
+            && pos.y <= laser.y + 24 && pos.y >= laser.y - 370;
+          const inRing = Math.hypot(pos.x - laser.x, pos.y - laser.y) <= laser.halfW + 34;
+          if (inColumn || inRing) {
+            damageSegment(e, seg, atk * laser.mul, { source: "pet" });
+          }
+        }
+      }
+      if (e.time >= laser.start + 3) e.petLaser = null;
     }
     const frontSegs = e.segments.filter((seg) => seg.alive && seg.s > 0 && seg.s < PATH_LEN);
     const onPath = frontSegs.filter((seg) => seg.s > 320);
@@ -2132,9 +2282,6 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
     e.petTimer -= dt;
     if (e.petTimer <= 0 && pool.length > 0) {
       if (pet.id === "fireDragon") {
-        e.petTimer = power.cd;
-        petCastAnim(e, 0.6);
-        e.dmgStats.pet.casts += 1;
         // Densest spot on the path (same targeting as skill zones).
         let best: Segment | null = null;
         let bestCount = -1;
@@ -2146,32 +2293,63 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
         if (best) {
           const c = pathPos(best.s);
           e.petFace = c.x < pp.x ? -1 : 1;
-          e.petFx.push({ x: c.x, y: c.y, r: power.radius, color: "#f97316", until: e.time + 0.45 });
-          burst(e, c.x, c.y, "#fb923c", 22);
-          burst(e, pp.x, pp.y, "#f97316", 8);
-          if (!muted) beep(220, 0.2, "sawtooth", 0.05, 90);
-          for (const seg of [...e.segments]) {
-            if (!seg.alive || seg.s <= 0) continue;
-            const pos = pathPos(seg.s);
-            if (Math.hypot(pos.x - c.x, pos.y - c.y) <= power.radius + SEG_R) {
-              damageSegment(e, seg, atk * power.mul, { source: "pet" });
+          e.dmgStats.pet.casts += 1;
+          if (power.laserMul > 0 && e.petSkillCount >= 4 && !e.petLaser) {
+            // 究極技能火焰激光 (Lv.18+): alternates with the initial
+            // spray — after every 4 sprays the next action is the
+            // laser pillar instead. It stands 3 seconds (ticks handled
+            // above); the spray timer rests until the pillar is done.
+            e.petSkillCount = 0;
+            e.petTimer = 3.4;
+            petCastAnim(e, 3.0);
+            e.petLaser = {
+              x: c.x, y: c.y, start: e.time, ticksDone: 0,
+              mul: power.laserMul * petGrowthMul(e), halfW: power.laserHalfW,
+            };
+            addFloater(e, c.x, c.y - 56, "🔥 火焰激光！", "#fdba74", true);
+            burst(e, pp.x, pp.y, "#f97316", 14);
+            if (!muted) beep(140, 0.45, "sawtooth", 0.07, 420);
+          } else {
+            e.petTimer = power.cd;
+            e.petSkillCount += 1;
+            petCastAnim(e, 0.6);
+            e.petFx.push({ x: c.x, y: c.y, r: power.radius, color: "#f97316", until: e.time + 0.45 });
+            burst(e, c.x, c.y, "#fb923c", 34);
+            burst(e, c.x, c.y, "#fde68a", 14);
+            burst(e, pp.x, pp.y, "#f97316", 8);
+            if (!muted) beep(220, 0.2, "sawtooth", 0.05, 90);
+            for (const seg of [...e.segments]) {
+              if (!seg.alive || seg.s <= 0) continue;
+              const pos = pathPos(seg.s);
+              if (Math.hypot(pos.x - c.x, pos.y - c.y) <= power.radius + SEG_R) {
+                damageSegment(e, seg, atk * power.mul * petGrowthMul(e), { source: "pet" });
+              }
             }
           }
+        } else {
+          e.petTimer = 0.4;
         }
       } else if (pet.id === "thunderBird") {
         e.petTimer = power.cd;
         petCastAnim(e, 0.6);
         e.dmgStats.pet.casts += 1;
+        // No advanced attack skill for now (pure attack pet, no
+        // auxiliary move): Lv.18/30 strengthen this basic chain
+        // itself — more jumps, shorter cooldown, bigger damage step
+        // (all in petPower).
+        const jumps = power.jumps;
+        const decay = 0.85;
+        const chainMul = power.mul;
         const pts: Array<{ x: number; y: number }> = [{ x: pp.x, y: pp.y }];
         const hitIds = new Set<number>();
         let cur: Segment | null = pool[0] ?? null;
         if (cur) e.petFace = pathPos(cur.s).x < pp.x ? -1 : 1;
-        for (let jump = 0; jump < power.jumps && cur; jump += 1) {
+        for (let jump = 0; jump < jumps && cur; jump += 1) {
           const pos = pathPos(cur.s);
           pts.push({ x: pos.x, y: pos.y });
           hitIds.add(cur.id);
           burst(e, pos.x, pos.y, "#fde047", 6);
-          damageSegment(e, cur, atk * power.mul * Math.pow(0.85, jump), { source: "pet" });
+          damageSegment(e, cur, atk * chainMul * petGrowthMul(e) * Math.pow(decay, jump), { source: "pet" });
           let next: Segment | null = null;
           let nd = 175;
           for (const seg of e.segments) {
@@ -2183,7 +2361,7 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
           cur = next;
         }
         e.chainFx.push({ pts, until: e.time + 0.26, color: "#fde047" });
-        if (!muted) beep(2093, 0.12, "square", 0.035, 1047);
+        if (!muted) beep(2093, 0.12, "square", 0.04, 784);
       } else if (pet.id === "robot") {
         e.petTimer = power.cd;
         let nearest: Segment | null = null;
@@ -2195,17 +2373,20 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
         }
         if (nearest) {
           e.petFace = pathPos(nearest.s).x < pp.x ? -1 : 1;
-          petCastAnim(e, 0.38);
           e.dmgStats.pet.casts += 1;
+          const swordMul = e.cls === "swordsman" ? (SWORD_DMG[e.build.swordLv] ?? 1) : 1;
+          // No advanced attack skill for now: Lv.18/30 strengthen the
+          // basic shot (petPower damage step); the advanced skill is
+          // auxiliary （超頻校準 on the cooldown-refund timer below).
+          petCastAnim(e, 0.38);
           const pos = pathPos(nearest.s);
           const ang = Math.atan2(pos.y - pp.y, pos.x - pp.x);
-          const swordMul = e.cls === "swordsman" ? (SWORD_DMG[e.build.swordLv] ?? 1) : 1;
           e.projectiles.push({
             x: pp.x, y: pp.y,
             vx: Math.cos(ang) * 620, vy: Math.sin(ang) * 620,
             pierce: 0, bounce: 0, hit: new Set(), dead: false, bounced: 0, extraLeft: 0,
             source: "pet", petShot: true,
-            dmgMul: power.mul / swordMul,
+            dmgMul: (power.mul * petGrowthMul(e)) / swordMul,
           });
           if (!muted && e.time - e.lastShotSound > 0.2) {
             e.lastShotSound = e.time;
@@ -2219,11 +2400,28 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
           e.petFace = pathPos(front.s).x < pp.x ? -1 : 1;
           petCastAnim(e, 0.6);
           e.dmgStats.pet.casts += 1;
+          // Basic dive (strengthened at Lv.18/30 in petPower; no
+          // advanced attack skill for now).
           const pos = pathPos(front.s);
           e.petFx.push({ x: pos.x, y: pos.y, r: 30, color: "#a78bfa", until: e.time + 0.35 });
           burst(e, pos.x, pos.y, "#c4b5fd", 12);
           addFloater(e, pos.x, pos.y - 40, "🦉 俯衝", "#c4b5fd");
-          damageSegment(e, front, atk * power.mul, { source: "pet" });
+          damageSegment(e, front, atk * power.mul * petGrowthMul(e), { source: "pet" });
+          // 進階輔助技能月夜增益 (Lv.18+): after every 4 dives, open
+          // an attack/crit buff window (read by currentAttack and
+          // the crit roll via owlBuff).
+          if (power.ultDur > 0) {
+            e.petSkillCount += 1;
+            if (e.petSkillCount >= 4) {
+              e.petSkillCount = 0;
+              e.petUltUntil = e.time + power.ultDur;
+              e.dmgStats.pet.casts += 1;
+              burst(e, pp.x, pp.y, "#c4b5fd", 24);
+              e.petFx.push({ x: pp.x, y: pp.y, r: 58, color: "#a78bfa", until: e.time + 0.6 });
+              addFloater(e, pp.x, pp.y - 56, `🌙 月夜增益！攻擊 +${power.ultMul}%・暴擊 +${power.ultCount}%（${power.ultDur} 秒）`, "#c4b5fd", true);
+              if (!muted) beep(1175, 0.25, "triangle", 0.05, 1760);
+            }
+          }
         }
       } else if (pet.id === "rockGiant") {
         e.petTimer = power.cd;
@@ -2242,15 +2440,74 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
           e.petFace = c.x < pp.x ? -1 : 1;
           petCastAnim(e, 0.95);
           e.dmgStats.pet.casts += 1;
+          // No advanced attack skill for now: the throw itself is
+          // strengthened at Lv.18/30 (petPower). 進階輔助技能大地守護：
+          // after every 4 throws, shields refill to full and every
+          // on-path dragon is slowed for ultDur seconds.
+          if (power.ultCount > 0) {
+            e.petSkillCount += 1;
+            if (e.petSkillCount >= power.ultCount) {
+              e.petSkillCount = 0;
+              e.shieldCharges = 2;
+              e.dmgStats.pet.casts += 1;
+              for (const seg of e.segments) {
+                if (seg.alive && seg.s > 0 && seg.s < PATH_LEN) {
+                  seg.slowUntil = Math.max(seg.slowUntil, e.time + power.ultDur);
+                }
+              }
+              burst(e, pp.x, pp.y, "#c9a86a", 26);
+              burst(e, e.heroX, HERO_Y - 50, "#e7d3a1", 18);
+              addFloater(e, W / 2, 150, `🪨 大地守護！護盾補滿・全場減速 ${power.ultDur} 秒`, "#e7d3a1", true);
+              if (!muted) beep(262, 0.3, "triangle", 0.06, 523);
+            }
+          }
           e.petRock = {
             fromX: pp.x + e.petFace * 26, fromY: pp.y - 34,
             x: c.x, y: c.y, at: e.time + 0.58,
-            mul: power.mul, radius: power.radius, slowDur: power.slowDur,
+            mul: power.mul * petGrowthMul(e),
+            radius: power.radius,
+            slowDur: power.slowDur,
           };
-          if (!muted) beep(160, 0.18, "triangle", 0.05, 80);
+          if (!muted) beep(160, 0.22, "triangle", 0.06, 55);
         }
       } else {
         e.petTimer = 1; // buff pets act on the aux timer below
+      }
+    }
+    // Timer-based 進階輔助技能 (Lv.18+ buff pets whose basic move is
+    // a continuous aura / periodic shield rather than a countable
+    // cast): 花精靈繁花祝福 / 石像鬼石化凝視.
+    if (power.ultCd > 0 && pool.length > 0) {
+      e.petUltTimer -= dt;
+      if (e.petUltTimer <= 0) {
+        e.petUltTimer = power.ultCd;
+        e.petFace = -1;
+        petCastAnim(e, 0.8);
+        e.dmgStats.pet.casts += 1;
+        if (pet.id === "flowerFairy") {
+          // 繁花祝福： aura multiplied for ultDur + shield.
+          e.petUltUntil = e.time + power.ultDur;
+          if (e.shieldCharges < 2) e.shieldCharges += 1;
+          burst(e, pp.x, pp.y, "#f9a8d4", 30);
+          burst(e, e.heroX, HERO_Y - 60, "#fbcfe8", 22);
+          e.petFx.push({ x: pp.x, y: pp.y, r: 64, color: "#f9a8d4", until: e.time + 0.6 });
+          addFloater(e, pp.x, pp.y - 56, `🌸 繁花祝福！光環 x${power.ultMul}（${power.ultDur} 秒）`, "#fbcfe8", true);
+          if (!muted) beep(1047, 0.3, "triangle", 0.06, 1568);
+        } else if (pet.id === "gargoyle") {
+          // 石化凝視 (auxiliary only, no damage): whole field slowed
+          // ultMul% for ultDur seconds, shield granted. The 50% slow
+          // is the seg.slowUntil effect (movement x0.5 while active).
+          if (e.shieldCharges < 2) e.shieldCharges += 1;
+          burst(e, pp.x, pp.y, "#94a3b8", 26);
+          addFloater(e, W / 2, 150, `🗿 石化凝視！全場減速 ${power.ultMul}%・${power.ultDur} 秒＋護盾`, "#cbd5e1", true);
+          for (const seg of e.segments) {
+            if (!seg.alive || seg.s <= 0 || seg.s >= PATH_LEN) continue;
+            seg.slowUntil = Math.max(seg.slowUntil, e.time + power.ultDur);
+            const sp = pathPos(seg.s);
+            burst(e, sp.x, sp.y, "#a5f3fc", 2);
+          }
+          if (!muted) beep(196, 0.4, "triangle", 0.07, 98);
+        }
       }
     }
     // Aux timer: buff pulses / shield regen / cooldown refund.
@@ -2269,7 +2526,7 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
         e.petAuxTimer = 6;
         e.dmgStats.pet.casts += 1;
         burst(e, pp.x, pp.y, "#f0b35e", 10);
-        addFloater(e, pp.x, pp.y - 46, `🐹 LULU 光環 攻擊+${power.atkPct.toFixed(1)}% 射速+${power.ratePct.toFixed(1)}% 星星+${power.starPct.toFixed(1)}%`, "#fcd9a0");
+        addFloater(e, pp.x, pp.y - 46, `🐹 LULU 光環 攻擊+${power.atkPct.toFixed(1)}% 射速+${power.ratePct.toFixed(1)}% 天賦星星+${power.starPct.toFixed(1)}%`, "#fcd9a0");
       } else if (pet.id === "gargoyle") {
         e.petAuxTimer = power.shieldCd;
         if (e.shieldCharges < 2) {
@@ -2300,6 +2557,23 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
         e.ultReadyAt = Math.max(e.time, e.ultReadyAt - power.refund);
         e.skill3ReadyAt = Math.max(e.time, e.skill3ReadyAt - power.refund);
         addFloater(e, pp.x, pp.y - 34, `🤖 技能冷卻 -${power.refund.toFixed(2)}s`, "#7dd3fc");
+        // 進階輔助技能超頻校準 (Lv.18+): after every 4 basic refunds,
+        // all skill cooldowns drop by a further ultMul seconds.
+        if (power.ultCount > 0) {
+          e.petSkillCount += 1;
+          if (e.petSkillCount >= power.ultCount) {
+            e.petSkillCount = 0;
+            e.dmgStats.pet.casts += 1;
+            petCastAnim(e, 0.7);
+            e.skill2ReadyAt = Math.max(e.time, e.skill2ReadyAt - power.ultMul);
+            e.ultReadyAt = Math.max(e.time, e.ultReadyAt - power.ultMul);
+            e.skill3ReadyAt = Math.max(e.time, e.skill3ReadyAt - power.ultMul);
+            burst(e, pp.x, pp.y, "#38bdf8", 24);
+            e.petFx.push({ x: pp.x, y: pp.y, r: 56, color: "#38bdf8", until: e.time + 0.6 });
+            addFloater(e, pp.x, pp.y - 56, `🤖 超頻校準！所有技能冷卻 -${power.ultMul} 秒`, "#7dd3fc", true);
+            if (!muted) beep(880, 0.25, "square", 0.045, 1760);
+          }
+        }
       } else {
         e.petAuxTimer = 5;
       }
@@ -3255,6 +3529,41 @@ function drawGame(ctx: CanvasRenderingContext2D, e: Engine) {
   // aura ring so the buff reads at a glance. Hero movement never
   // changes the pet's size or position (no shrink/shift yield) and it
   // is always fully opaque — the hero may overlap it.
+  // 火焰激光 pillar (小火龍 Lv.18+): the user's 12-frame sheet —
+  // eruption frames first, full pillar looping while it stands, then
+  // collapse/smoke frames as the 3 seconds run out. Drawn additive
+  // over the dragons; 超究極體 (Lv.30) gets a taller, wider pillar.
+  if (e.petLaser) {
+    const laser = e.petLaser;
+    const lt = e.time - laser.start;
+    const frame = lt < 0.45
+      ? Math.min(2, Math.floor(lt / 0.15))
+      : lt > 2.55
+        ? 9 + Math.min(2, Math.floor((lt - 2.55) / 0.15))
+        : 3 + (Math.floor((lt - 0.45) / 0.18) % 6);
+    const superUlt = (e.pet?.lv ?? 0) >= 30;
+    const lw = superUlt ? 208 : 172;
+    const lh = superUlt ? 438 : 384;
+    ctx.save();
+    ctx.globalCompositeOperation = "lighter";
+    ctx.globalAlpha = lt > 2.7 ? Math.max(0, 1 - (lt - 2.7) / 0.3) : 0.96;
+    const glow = ctx.createRadialGradient(laser.x, laser.y, 4, laser.x, laser.y, lw * 0.72);
+    glow.addColorStop(0, "rgba(249,115,22,0.5)");
+    glow.addColorStop(1, "rgba(249,115,22,0)");
+    ctx.fillStyle = glow;
+    ctx.beginPath();
+    ctx.ellipse(laser.x, laser.y + 8, lw * 0.72, lw * 0.3, 0, 0, Math.PI * 2);
+    ctx.fill();
+    if (fireLaserImg.complete && fireLaserImg.naturalWidth > 0) {
+      ctx.drawImage(
+        fireLaserImg,
+        (frame % 4) * LASER_CELL_W, Math.floor(frame / 4) * LASER_CELL_H,
+        LASER_CELL_W, LASER_CELL_H,
+        laser.x - lw / 2, laser.y + 28 - lh, lw, lh,
+      );
+    }
+    ctx.restore();
+  }
   for (const fx of e.petFx) {
     const t = Math.max(0, (fx.until - e.time) / 0.45);
     ctx.save();
@@ -3297,23 +3606,38 @@ function drawGame(ctx: CanvasRenderingContext2D, e: Engine) {
   }
   if (e.pet) {
     const def = PETS[e.pet.id];
-    const { stage } = petStage(e.pet.lv);
+    const { stage } = petStage(e.pet.lv, e.pet.id);
     const base = petPos(e);
     const isRock = e.pet.id === "rockGiant";
     const isGuinea = e.pet.id === "guineaPig";
+    // 小火龍 Lv.18+ 究極體 / Lv.30 超究極體 swaps to the molten-dragon
+    // atlas; the five pets on the user's evolution sheet swap to
+    // pets-ult.png (top rows at Lv.18, bottom rows at Lv.30). Rock
+    // giant / LULU keep their art and grow via stage effects.
+    const isFireUlt = e.pet.id === "fireDragon" && e.pet.lv >= 18;
+    const petUltCol = PET_ULT_COL[e.pet.id];
+    const isPetUlt = petUltCol !== undefined && e.pet.lv >= 18;
+    const isPetSuper = isPetUlt && e.pet.lv >= 30;
     // Fixed size and position: hero movement never shrinks or shifts
     // the pet (station pets stay at their station; LULU keeps running
     // her own lane route), and it is always drawn fully opaque. The
     // hero may overlap the pet — the pet does not react.
     const pp = base;
-    // Same cell aspect as the menu portrait; body grows with stage.
+    // Same cell aspect as the menu portrait; body grows with stage
+    // (growth tapers past 完全體 so 究極體/超究極體 stay on station).
     // LULU is smaller (a guinea pig at the hero's feet); her front-view
     // eat/happy frames get a touch more width than the run frames.
+    const grow = Math.min(stage, 3);
+    const extra = Math.max(0, stage - 3);
     const dw = isGuinea
-      ? (e.petMode === "run" ? 88 + stage * 6 : 94 + stage * 5)
-      : isRock ? 138 + stage * 9 : 112 + stage * 10;
+      ? (e.petMode === "run" ? 88 + grow * 6 + extra * 5 : 94 + grow * 5 + extra * 4)
+      : isFireUlt ? 148 + (stage >= 5 ? 14 : 0)
+      : isPetUlt ? 116 + grow * 10 + extra * 7
+      : isRock ? 138 + grow * 9 + extra * 6 : 112 + grow * 10 + extra * 7;
     const dh = isGuinea
       ? (dw * GUINEA_CELL_H) / GUINEA_CELL_W
+      : isFireUlt ? (dw * FIRE_ULT_CELL_H) / FIRE_ULT_CELL_W
+      : isPetUlt ? (dw * PET_ULT_CELL_H) / PET_ULT_CELL_W
       : isRock ? (dw * ROCK_CELL_H) / ROCK_CELL_W : (dw * PET_CELL_H) / PET_CELL_W;
     ctx.save();
     ctx.globalAlpha = 1; // pet body always fully opaque
@@ -3322,7 +3646,7 @@ function drawGame(ctx: CanvasRenderingContext2D, e: Engine) {
     ctx.fillStyle = "rgba(0,0,0,0.35)";
     ctx.fill();
     const glow = ctx.createRadialGradient(pp.x, pp.y, 2, pp.x, pp.y, dw * 0.52);
-    glow.addColorStop(0, `${def.color}${stage >= 3 ? "66" : "40"}`);
+    glow.addColorStop(0, `${def.color}${stage >= 5 ? "8c" : stage >= 4 ? "78" : stage >= 3 ? "66" : "40"}`);
     glow.addColorStop(1, `${def.color}00`);
     ctx.fillStyle = glow;
     ctx.beginPath();
@@ -3371,12 +3695,22 @@ function drawGame(ctx: CanvasRenderingContext2D, e: Engine) {
         ? (t < 0.34 ? 2 : t < 0.58 ? 3 : t < 0.82 ? 4 : 5)
         : (t < 0.18 ? 2 : t < 0.55 ? 3 : t < 0.85 ? 4 : 5);
     }
+    // pets-ult.png rows: 究極體 front/back/side = 0/1/2, 超究極體
+    // front/back/side = 3/4/5. Battle idles on the back row and
+    // casts with the single side frame (plus a small lunge below).
+    const ultRow = isPetSuper
+      ? (e.time < e.petAnimUntil ? 5 : 4)
+      : (e.time < e.petAnimUntil ? 2 : 1);
+    const castLunge = isPetUlt && e.time < e.petAnimUntil
+      ? Math.sin(Math.min(1, (e.time - e.petAnimStart) / Math.max(0.01, e.petAnimUntil - e.petAnimStart)) * Math.PI) * 5
+      : 0;
     const guineaFrame = e.petMode === "happy"
       ? 1
       : e.petMode === "eat"
         ? ([2, 3, 2, 3, 4, 5][Math.floor(e.time / 0.36) % 6] ?? 2)
         : (e.petFace > 0 ? 6 : 10) + (Math.floor(e.time / 0.13) % 4);
-    const petImg = isGuinea ? guineaPigImg : isRock ? rockGiantImg : petsImg;
+    const petImg = isGuinea ? guineaPigImg : isRock ? rockGiantImg
+      : isFireUlt ? fireDragonUltImg : isPetUlt ? petsUltImg : petsImg;
     if (petImg.complete && petImg.naturalWidth > 0) {
       ctx.save();
       ctx.translate(pp.x, pp.y);
@@ -3397,6 +3731,23 @@ function drawGame(ctx: CanvasRenderingContext2D, e: Engine) {
           petImg,
           row * ROCK_CELL_W, 0, ROCK_CELL_W, ROCK_CELL_H,
           -(dw * ROCK_ANCHOR_X) / ROCK_CELL_W, -dh / 2, dw, dh,
+        );
+      } else if (isFireUlt) {
+        // 究極體 atlas: one column, same row order as pets.png.
+        ctx.drawImage(
+          petImg,
+          0, row * FIRE_ULT_CELL_H, FIRE_ULT_CELL_W, FIRE_ULT_CELL_H,
+          -dw / 2, -dh / 2, dw, dh,
+        );
+      } else if (isPetUlt && petUltCol !== undefined) {
+        // 五寵究極體／超究極體 atlas: back-row idle, side-row cast.
+        // The translate above already flipped toward the dragon, so
+        // the lunge is +x in flipped space.
+        ctx.drawImage(
+          petImg,
+          petUltCol * PET_ULT_CELL_W, ultRow * PET_ULT_CELL_H,
+          PET_ULT_CELL_W, PET_ULT_CELL_H,
+          -dw / 2 + castLunge, -dh / 2, dw, dh,
         );
       } else {
         ctx.drawImage(
@@ -3445,6 +3796,42 @@ function drawGame(ctx: CanvasRenderingContext2D, e: Engine) {
       ctx.beginPath();
       ctx.ellipse(pp.x, pp.y - dh * 0.52, dw * 0.16, dh * 0.07, 0, 0, Math.PI * 2);
       ctx.stroke();
+      if (stage >= 5) {
+        // 超究極體： a second, wider halo ring.
+        ctx.beginPath();
+        ctx.ellipse(pp.x, pp.y - dh * 0.58, dw * 0.23, dh * 0.1, 0, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+    // 究極體火焰光環 (stage >= 4, every pet): a burning ring at the
+    // feet plus embers rising around the body; 超究極體 burns bigger.
+    if (stage >= 4) {
+      const ringY = isGuinea ? 630 : pp.y + dh / 2 - 4;
+      const ringR = dw * (stage >= 5 ? 0.52 : 0.44);
+      ctx.save();
+      ctx.globalCompositeOperation = "lighter";
+      for (let i = 0; i < 3; i += 1) {
+        const pulse = 1 + Math.sin(e.time * 6 + i * 2.1) * 0.07;
+        ctx.strokeStyle = `rgba(249,115,22,${0.55 - i * 0.14})`;
+        ctx.lineWidth = 3.2 - i * 0.8;
+        ctx.shadowColor = "#f97316";
+        ctx.shadowBlur = 10;
+        ctx.beginPath();
+        ctx.ellipse(pp.x, ringY, ringR * pulse - i * 5, ringR * 0.24 * pulse - i * 1.6, 0, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+      const embers = stage >= 5 ? 14 : 9;
+      for (let i = 0; i < embers; i += 1) {
+        const cycle = (e.time * 0.55 + i / embers) % 1;
+        const ex = pp.x + Math.sin(i * 2.39 + e.time * 1.7) * dw * 0.4;
+        const ey = ringY - cycle * dh * 1.15;
+        ctx.globalAlpha = (1 - cycle) * 0.9;
+        ctx.fillStyle = i % 3 === 0 ? "#fde68a" : "#fb923c";
+        ctx.beginPath();
+        ctx.arc(ex, ey, 2.6 - cycle * 1.4, 0, Math.PI * 2);
+        ctx.fill();
+      }
       ctx.restore();
     }
     // level badge
@@ -3713,23 +4100,40 @@ function damageRows(e: Engine): DamageRow[] {
  *  engine uses, so the card never promises what battle does not do). */
 function petEffectText(id: PetId, lv: number): string {
   const pw = petPower(id, lv);
+  // Only 小火龍 has an advanced attack skill; the rest gain an
+  // advanced auxiliary skill at Lv.18 (雷鳥： basic chain strengthened
+  // instead, handled in its own case below).
+  const ultNote = (name: string, detail: string, kind = "進階輔助技能") => (pw.ultMul > 0
+    ? `；${kind}${name}：${detail}`
+    : `；Lv.18 究極體新增${kind}${name}`);
   switch (id) {
     case "guineaPig":
-      return `免費光環（不會攻擊）：全程攻擊 +${pw.atkPct.toFixed(1)}%、射速 +${pw.ratePct.toFixed(1)}%、結算星星 +${pw.starPct.toFixed(1)}%；戰鬥中在底部左右跑、偶爾停下吃瓜子`;
+      return `免費光環（不會攻擊、不進化究極體，升級光環持續變強）：全程攻擊 +${pw.atkPct.toFixed(1)}%、射速 +${pw.ratePct.toFixed(1)}%、結算天賦星星 +${pw.starPct.toFixed(1)}%；戰鬥中在底部左右跑、偶爾停下吃瓜子`;
     case "fireDragon":
-      return `每 ${pw.cd} 秒噴火：密集處半徑 ${Math.round(pw.radius)} 內每段 ${pw.mul.toFixed(2)} 倍攻擊傷害`;
+      return `每 ${pw.cd} 秒噴火：密集處半徑 ${Math.round(pw.radius)} 內每段 ${pw.mul.toFixed(2)} 倍攻擊傷害（隨主角攻擊、技能層數與章節成長）`
+        + ultNote("🔥火焰激光", `每噴火 4 次後改放激光柱（維持 3 秒、每秒跳傷一次共 3 跳，柱身與柱底範圍內每段 ${pw.laserMul.toFixed(2)} 倍攻擊${lv >= 30 ? "，超究極體激光更粗" : ""}，傷害計入寵物列）`, "究極技能");
     case "thunderBird":
-      return `每 ${pw.cd} 秒閃電連鎖 ${pw.jumps} 段：首段 ${pw.mul.toFixed(2)} 倍攻擊、逐跳衰減 15%`;
+      return `每 ${pw.cd} 秒閃電連鎖 ${pw.jumps} 段：首段 ${pw.mul.toFixed(2)} 倍攻擊、逐跳衰減 15%（隨主角成長）`
+        + (lv >= 30
+          ? "；超究極體形態：基礎連鎖再強化（跳躍更多、冷卻更短、傷害跳升；先不做進階攻擊技能）"
+          : lv >= 18
+            ? "；究極體形態：基礎連鎖強化（跳躍 +2 段、冷卻縮短、傷害跳升；先不做進階攻擊技能）"
+            : "；Lv.18 究極體換形態並強化基礎連鎖（跳躍 +2 段、冷卻縮短），Lv.30 超究極體再強化（先不做進階攻擊技能）");
     case "flowerFairy":
-      return `光環全程：攻擊 +${pw.atkPct.toFixed(1)}%、射速 +${pw.ratePct.toFixed(0)}%`;
+      return `光環全程：攻擊 +${pw.atkPct.toFixed(1)}%、射速 +${pw.ratePct.toFixed(0)}%`
+        + ultNote("🌸繁花祝福", `每 ${pw.ultCd} 秒光環效果 x${pw.ultMul} 持續 ${pw.ultDur} 秒並補 1 層護盾`);
     case "gargoyle":
-      return `全場龍減速 ${pw.slowPct.toFixed(1)}%、綠球磁吸大增、開局護盾 +1 且每 ${pw.shieldCd.toFixed(0)} 秒補 1 層（最多 2）`;
+      return `全場龍減速 ${pw.slowPct.toFixed(1)}%、綠球磁吸大增、開局護盾 +1 且每 ${pw.shieldCd.toFixed(0)} 秒補 1 層（最多 2）`
+        + ultNote("🗿石化凝視", `每 ${pw.ultCd} 秒全場龍減速 ${pw.ultMul}% 持續 ${pw.ultDur} 秒並補 1 層護盾（純輔助、不造成傷害）`);
     case "robot":
-      return `每 ${pw.cd} 秒射擊最近龍段 ${pw.mul.toFixed(2)} 倍攻擊；每 5 秒所有技能冷卻 -${pw.refund.toFixed(2)} 秒`;
+      return `每 ${pw.cd} 秒射擊最近龍段 ${pw.mul.toFixed(2)} 倍攻擊（隨主角成長）；每 5 秒所有技能冷卻 -${pw.refund.toFixed(2)} 秒`
+        + ultNote("🤖超頻校準", `基礎射擊已強化；每縮短冷卻 ${pw.ultCount} 次後，所有技能冷卻再 -${pw.ultMul} 秒（先不做進階攻擊技能）`);
     case "owl":
-      return `每 ${pw.cd} 秒俯衝龍頭 ${pw.mul.toFixed(2)} 倍攻擊；暴擊率 +${pw.critPct.toFixed(1)}%、過關星星 +${pw.starPct.toFixed(1)}%、寶箱／精英額外 ★+1`;
+      return `每 ${pw.cd} 秒俯衝龍頭 ${pw.mul.toFixed(2)} 倍攻擊（隨主角成長）；暴擊率 +${pw.critPct.toFixed(1)}%、過關天賦星星 +${pw.starPct.toFixed(1)}%、寶箱／精英額外天賦 ★+1`
+        + ultNote("🌙月夜增益", `基礎俯衝已強化；每俯衝 4 次後攻擊 +${pw.ultMul}%・暴擊率 +${pw.ultCount}% 持續 ${pw.ultDur} 秒（先不做進階攻擊技能）`);
     case "rockGiant":
-      return `每 ${pw.cd} 秒投石密集處：半徑 ${Math.round(pw.radius)} 內每段 ${pw.mul.toFixed(2)} 倍攻擊＋減速 50% 持續 ${pw.slowDur.toFixed(1)} 秒；開局護盾 +1 且每 ${pw.shieldCd.toFixed(0)} 秒補 1 層（最多 2，擋紅球／火球懲罰一次）`;
+      return `每 ${pw.cd} 秒投石密集處：半徑 ${Math.round(pw.radius)} 內每段 ${pw.mul.toFixed(2)} 倍攻擊（隨主角成長）＋減速 50% 持續 ${pw.slowDur.toFixed(1)} 秒；開局護盾 +1 且每 ${pw.shieldCd.toFixed(0)} 秒補 1 層（最多 2，擋紅球／火球懲罰一次）`
+        + ultNote("🪨大地守護", `基礎投石已強化；每投石 ${pw.ultCount} 次後護盾補滿（2 層）＋全場龍減速 ${pw.ultMul}% 持續 ${pw.ultDur} 秒（先不做進階攻擊技能）`);
   }
 }
 
@@ -3740,15 +4144,24 @@ function petEffectText(id: PetId, lv: number): string {
  *  the sprite also grows slightly per stage. Locked pets are greyed. */
 function PetAvatar({ id, lv, size = 76 }: { id: PetId; lv: number; size?: number }) {
   const def = PETS[id];
-  const { stage, label } = petStage(Math.max(1, lv));
-  const spriteH = size * (0.84 + stage * 0.05);
+  const { stage, label } = petStage(Math.max(1, lv), id);
+  const spriteH = size * (0.84 + Math.min(stage, 3) * 0.05 + Math.max(0, stage - 3) * 0.03);
   // Rock giant / LULU front frames live in their own atlases; show the
   // body window instead of the whole wide cell (rock: cell x 0..214 of
-  // 314; LULU: centred 132px window of her 248px cell).
+  // 314; LULU: centred 132px window of her 248px cell). 小火龍 Lv.18+
+  // shows the molten-dragon front frame; the five sheet pets show
+  // their 究極體 (Lv.18) / 超究極體 (Lv.30) front frame instead.
   const isRock = id === "rockGiant";
   const isGuinea = id === "guineaPig";
+  const isFireUlt = id === "fireDragon" && lv >= 18;
+  // 五寵 Lv.18 究極體 front = pets-ult.png row 0, Lv.30 超究極體
+  // front = row 3 (backgroundPosition y 0% / 60% of 6 rows).
+  const petUltCol = PET_ULT_COL[id];
+  const isPetUlt = petUltCol !== undefined && lv >= 18;
   const spriteW = isGuinea
     ? (spriteH * 132) / GUINEA_CELL_H
+    : isFireUlt ? (spriteH * FIRE_ULT_CELL_W) / FIRE_ULT_CELL_H
+    : isPetUlt ? (spriteH * PET_ULT_CELL_W) / PET_ULT_CELL_H
     : isRock ? (spriteH * 214) / ROCK_CELL_H : (spriteH * PET_CELL_W) / PET_CELL_H;
   const unlocked = lv > 0;
   return (
@@ -3791,11 +4204,14 @@ function PetAvatar({ id, lv, size = 76 }: { id: PetId; lv: number; size?: number
         className="relative"
         style={{
           width: spriteW, height: spriteH,
-          backgroundImage: `url(${isGuinea ? guineaPigUrl : isRock ? rockGiantUrl : petsUrl})`,
-          backgroundSize: isGuinea ? "752% 400%" : isRock ? "880% 100%" : "600% 600%",
+          backgroundImage: `url(${isGuinea ? guineaPigUrl : isRock ? rockGiantUrl : isFireUlt ? fireDragonUltUrl : isPetUlt ? petsUltUrl : petsUrl})`,
+          backgroundSize: isGuinea ? "752% 400%" : isRock ? "880% 100%" : isFireUlt ? "100% 600%" : isPetUlt ? "500% 600%" : "600% 600%",
           backgroundPosition: isGuinea
             ? "6.7% 0%"
-            : isRock ? "0% 0%" : `${PET_COL[id] * 20}% 0%`,
+            : isRock || isFireUlt ? "0% 0%"
+            : isPetUlt && petUltCol !== undefined
+              ? `${petUltCol * 25}% ${lv >= 30 ? 60 : 0}%`
+              : `${PET_COL[id] * 20}% 0%`,
           backgroundRepeat: "no-repeat",
           opacity: unlocked ? 1 : 0.6,
           filter: unlocked
@@ -3834,6 +4250,29 @@ function PetAvatar({ id, lv, size = 76 }: { id: PetId; lv: number; size?: number
           }}
         />
       )}
+      {stage >= 5 && unlocked && (
+        <span
+          className="absolute"
+          style={{
+            left: "50%", top: -7, width: size * 0.58, height: size * 0.17,
+            transform: "translateX(-50%)", borderRadius: "50%",
+            border: "2px solid rgba(253,224,71,0.8)",
+            boxShadow: "0 0 12px 3px rgba(250,204,21,0.55)",
+          }}
+        />
+      )}
+      {stage >= 4 && unlocked && (
+        <span
+          className="absolute"
+          style={{
+            left: "50%", bottom: 1, width: size * (stage >= 5 ? 1.06 : 0.92),
+            height: size * 0.24, transform: "translateX(-50%)",
+            borderRadius: "50%",
+            border: "3px solid rgba(249,115,22,0.85)",
+            boxShadow: "0 0 14px 4px rgba(249,115,22,0.55), inset 0 0 10px 2px rgba(251,146,60,0.5)",
+          }}
+        />
+      )}
     </span>
   );
 }
@@ -3849,11 +4288,12 @@ export function App() {
   const [rerolls, setRerolls] = useState(1);
   const [paused, setPaused] = useState(false);
   const [result, setResult] = useState<{
-    win: boolean; stars: number; kills: number; time: number;
+    win: boolean; stars: number; petCoins: number; petCoinText: string; kills: number; time: number;
     firstClear: boolean; demonStage: boolean; bestCombo: number; petStarText: string;
     damage: DamageRow[]; totalDamage: number;
   } | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
+  const [confirmPetReset, setConfirmPetReset] = useState(false);
   const [homeTab, setHomeTab] = useState<"main" | "pets">("main");
   const [warning, setWarning] = useState(false);
   const [demonSpecial, setDemonSpecial] = useState(false);
@@ -3985,17 +4425,27 @@ export function App() {
         const petStarMul = starPet
           ? 1 + petPower(starPet.id, starPet.lv).starPct / 100 : 1;
         const stars = Math.round(baseStars * (e.demonStage ? 2 : 1) * petStarMul);
+        const coinReward = petCoinReward({
+          chapter: e.chapter, win: e.over === "win", firstClear,
+          demonStage: e.demonStage, kills: e.kills,
+        });
         const damage = damageRows(e);
         setResult({
-          win: e.over === "win", stars, kills: e.kills, time: e.time,
+          win: e.over === "win", stars,
+          petCoins: coinReward.total,
+          petCoinText: `${e.over === "win" ? (firstClear ? "首次通關" : "通關") : "奮戰"} 🐾${coinReward.base}`
+            + (coinReward.milestone > 0 ? `＋擊殺里程碑 🐾${coinReward.milestone}` : "")
+            + (coinReward.doubled ? "，惡魔特殊關 x2" : ""),
+          kills: e.kills, time: e.time,
           firstClear, demonStage: e.demonStage, bestCombo: e.bestCombo,
           petStarText: starPet
-            ? `${PETS[starPet.id].emoji} ${PETS[starPet.id].name}星星 +${petPower(starPet.id, starPet.lv).starPct.toFixed(1)}%`
+            ? `${PETS[starPet.id].emoji} ${PETS[starPet.id].name}天賦星星 +${petPower(starPet.id, starPet.lv).starPct.toFixed(1)}%`
             : "",
           damage, totalDamage: damage.reduce((sum, r) => sum + r.damage, 0),
         });
         updateSave({
           stars: saveRef.current.stars + stars,
+          petCoins: saveRef.current.petCoins + coinReward.total,
           clearedChapter: e.over === "win" && !e.demonStage
             ? Math.max(saveRef.current.clearedChapter, e.chapter)
             : saveRef.current.clearedChapter,
@@ -4082,6 +4532,13 @@ export function App() {
   };
 
   const baseCost = save.baseAttackLv >= BASE_ATTACK_MAX ? null : baseAttackCost(save.baseAttackLv);
+  // Pet investment reset: every unlocked pet back to Lv.1, upgrade
+  // 肉球幣 refunded in full (LULU at her half price); unlocks are kept, so
+  // unlock fees are not refunded and the equipped pet stays equipped.
+  const petRefundRows = PET_IDS
+    .map((id) => ({ id, lv: save.pets[id] ?? 0, refund: petLevelRefund(id, save.pets[id] ?? 0) }))
+    .filter((row) => row.refund > 0);
+  const petRefundTotal = petRefundRows.reduce((sum, row) => sum + row.refund, 0);
   const chapterButtons = useMemo(() => {
     const list: number[] = [];
     for (let ch = 1; ch <= maxChapter + 1; ch += 1) list.push(ch);
@@ -4302,7 +4759,7 @@ export function App() {
                 <p className="mt-2 text-sm leading-6 text-[var(--dim)]">
                   {cls.name}・攻擊 {Math.round(currentAttack(e))}・{cls.projectile} x{e.build.projectiles}
                   <br />
-                  彈跳 {e.build.bounce}/{BOUNCE_MAX}（後期解鎖・衰減 70%／50%／35%）・貫穿 {e.build.pierce}・暴擊 {Math.round(e.build.critChance * 100)}%
+                  彈跳 {e.build.bounce}/{BOUNCE_MAX}（後期解鎖・衰減 70%／50%／35%）・貫穿 {e.build.pierce}・暴擊 {Math.round((e.build.critChance + owlBuff(e).critPct / 100) * 100)}%
                   <br />
                   {e.build.hasSkill2 ? `${cls.skill2.name} 已取得（傷害 Lv.${e.build.skill2DmgLv}）` : `${cls.skill2.name} 未取得`}
                   <br />
@@ -4324,7 +4781,7 @@ export function App() {
                   <br />
                   {e.pet && (
                     <>
-                      寵物：{PETS[e.pet.id].emoji} {PETS[e.pet.id].name} Lv.{e.pet.lv}（{PETS[e.pet.id].roleLabel}・{petStage(e.pet.lv).label}）— {petEffectText(e.pet.id, e.pet.lv)}
+                      寵物：{PETS[e.pet.id].emoji} {PETS[e.pet.id].name} Lv.{e.pet.lv}（{PETS[e.pet.id].roleLabel}・{petStage(e.pet.lv, e.pet.id).label}）— {petEffectText(e.pet.id, e.pet.lv)}
                       <br />
                     </>
                   )}
@@ -4364,7 +4821,9 @@ export function App() {
                 {result.demonStage ? `😈 惡魔特殊關（第 ${chapter} 章強度）` : `第 ${chapter} 章`}・擊殺 {result.kills}・用時 {Math.floor(result.time / 60)} 分 {Math.floor(result.time % 60)} 秒
                 {result.firstClear ? "・首次通關" : ""}{result.demonStage ? "・惡魔特殊關獎勵 x2・正式進度不變" : ""}{result.petStarText ? `・${result.petStarText}` : ""}・最高 {result.bestCombo} 連殺
               </p>
-              <p className="mt-2 text-lg font-black text-amber-300">★ +{result.stars}</p>
+              <p className="mt-2 text-lg font-black text-amber-300">★ 天賦星星 +{result.stars}</p>
+              <p className="text-lg font-black text-pink-300">🐾 肉球幣 +{result.petCoins}</p>
+              <p className="text-xs text-[var(--dim)]">{result.petCoinText}（寵物專用，與天賦星星分開）</p>
               <div className="mt-3 text-left" aria-label="招式累計傷害表">
                 <div className="flex items-baseline justify-between">
                   <h3 className="text-base font-black">招式累計傷害</h3>
@@ -4449,8 +4908,9 @@ export function App() {
   // -------------------------------------------------------------- home
   return (
     <div className="mx-auto min-h-dvh w-full max-w-[560px] bg-[var(--bg)] px-4 pb-safe">
-      <div className="flex items-center gap-2 pt-safe">
-        <span className="rounded-full bg-amber-500/20 px-3 py-1 font-black text-amber-300">★ {save.stars}</span>
+      <div className="flex flex-wrap items-center gap-2 pt-safe">
+        <span className="rounded-full bg-amber-500/20 px-3 py-1 font-black text-amber-300" aria-label={`天賦星星 ${save.stars}`}>★ 天賦 {save.stars}</span>
+        <span className="rounded-full bg-pink-500/20 px-3 py-1 font-black text-pink-300" aria-label={`寵物肉球幣 ${save.petCoins}`}>🐾 肉球 {save.petCoins}</span>
         <span className="text-sm text-[var(--dim)]">已通關 {save.clearedChapter} 章</span>
         <button
           type="button"
@@ -4461,6 +4921,24 @@ export function App() {
           {save.muted ? "🔇 音效關" : "🔊 音效開"}
         </button>
       </div>
+      {save.petMigration && (
+        <div className="mt-2 flex items-center gap-2 rounded-2xl bg-pink-500/15 p-3 text-sm leading-6" role="status">
+          <p className="min-w-0 flex-1">
+            🐾 寵物貨幣已與天賦星星分開：以前解鎖／升級寵物花的
+            <b className="text-amber-300"> ★ {save.petMigration.refundStars} 已退回天賦星星</b>，
+            並依已通關 {save.clearedChapter} 章補發
+            <b className="text-pink-300"> 🐾 {save.petMigration.grantedCoins} 肉球幣</b>；
+            寵物解鎖與等級不變，之後寵物只花肉球幣。
+          </p>
+          <button
+            type="button"
+            className="shrink-0 rounded-xl bg-black/30 px-3 py-2 font-black"
+            onClick={() => updateSave({ petMigration: null })}
+          >
+            知道了
+          </button>
+        </div>
+      )}
 
       <h1 className="mt-4 text-lg font-black">章節（一局約 5~6 分鐘）</h1>
       <div className="mt-2 grid grid-cols-4 gap-2">
@@ -4496,7 +4974,7 @@ export function App() {
         disabled={save.clearedChapter < 1}
         aria-label={save.clearedChapter < 1
           ? "惡魔特殊關未解鎖，通關第 1 章後開放"
-          : `挑戰惡魔特殊關，第 ${save.clearedChapter} 章強度，獎勵星星 x2，失敗不影響正式進度`}
+          : `挑戰惡魔特殊關，第 ${save.clearedChapter} 章強度，獎勵天賦星星與肉球幣 x2，失敗不影響正式進度`}
         onClick={() => startBattle(Math.max(1, save.clearedChapter), true)}
         className={`mt-3 w-full rounded-2xl border-2 border-red-900 py-3 text-left font-black ${
           save.clearedChapter < 1 ? "bg-black/30 text-[var(--dim)] opacity-50" : "bg-red-950 text-red-200"
@@ -4507,7 +4985,7 @@ export function App() {
           <span className="block text-xs font-bold opacity-80">
             {save.clearedChapter < 1
               ? "額外挑戰關，不會出現在正式章節"
-              : `以第 ${save.clearedChapter} 章強度挑戰・約四分之一龍段惡魔化・獎勵星星 x2・失敗不影響正式進度`}
+              : `以第 ${save.clearedChapter} 章強度挑戰・約四分之一龍段惡魔化・獎勵天賦星星與肉球幣 x2・失敗不影響正式進度`}
           </span>
         </span>
       </button>
@@ -4581,7 +5059,7 @@ export function App() {
           <p className="mt-1 text-sm leading-6 text-[var(--dim)]">
             攻擊型自動打怪、Buff 型專心加成、均衡型兩邊都沾。寵物固定站在畫面右下角默默自動出手（不跟隨主角、不擋技能鈕；大小與位置固定，主角移動靠近也不會縮小或移位，保持不透明），傷害在結算表獨立一列；
             例外是免費寵物天竺鼠LULU：開局就解鎖、只有光環不會攻擊，戰鬥中照自己的路線在畫面底部左右跑來跑去、偶爾停下吃瓜子，主角移動不會影響她的大小與位置（保持不透明）。
-            用星星解鎖與升級（最高 Lv.{PET_MAX_LV}，LULU 升級半價），Lv.4 成長（星光）、Lv.7 進化（光翼）、Lv.10 完全體（光環）外觀光效會變，體型也變大。選單看正面、戰鬥中背面待機，出手時朝龍的方向播攻擊動作（LULU 選單正面、戰鬥側面跑／正面吃瓜子）。
+            用🐾肉球幣解鎖與升級（最高 Lv.{PET_MAX_LV}，LULU 升級半價；★天賦星星只升基礎天賦、兩種貨幣分開取得：通關／重打／惡魔特殊關 x2／每 100 擊殺里程碑都給肉球幣），Lv.4 成長（星光）、Lv.7 進化（光翼）、Lv.10 完全體（光環）、Lv.18 究極體（火焰光環＋數值跳升）、Lv.30 超究極體（雙光環＋大火焰光環）外觀光效會變，體型也變大；小火龍 Lv.18 換熔岩龍形態＋究極技能火焰激光，雷鳥／花精靈／石像鬼／小機器人／貓頭鷹 Lv.18 換究極體形態、Lv.30 換超究極體形態（岩石巨人圖待補、先以放大＋光效呈現）；其他寵物先不做進階攻擊技能、改強化基礎攻擊，有輔助招式的（花精靈／石像鬼／小機器人／貓頭鷹／岩石巨人）Lv.18 新增進階輔助技能、Lv.30 再強化；LULU 不進化究極體，升級光環持續變強。寵物已大幅強化（傷害約 2.2 倍、光環約 2 倍），怪物血量同步調漲 1/3。選單看正面、戰鬥中背面待機，出手時朝龍的方向播攻擊動作（LULU 選單正面、戰鬥側面跑／正面吃瓜子）。
           </p>
           {save.equippedPet && (save.pets[save.equippedPet] ?? 0) > 0 ? (
             <div className="mt-3 flex items-center gap-3 rounded-2xl bg-[var(--surface)] p-3">
@@ -4589,7 +5067,7 @@ export function App() {
               <div className="min-w-0 flex-1 text-sm">
                 <p className="font-black" style={{ color: PETS[save.equippedPet].color }}>
                   上場中：{PETS[save.equippedPet].name} Lv.{save.pets[save.equippedPet]}
-                  （{PETS[save.equippedPet].roleLabel}・{petStage(save.pets[save.equippedPet] ?? 1).label}）
+                  （{PETS[save.equippedPet].roleLabel}・{petStage(save.pets[save.equippedPet] ?? 1, save.equippedPet).label}）
                 </p>
                 <p className="text-[var(--dim)]">{petEffectText(save.equippedPet, save.pets[save.equippedPet] ?? 1)}</p>
               </div>
@@ -4606,6 +5084,24 @@ export function App() {
               尚未裝備寵物：天竺鼠LULU 已免費解鎖，點她的「裝備上場」下一局就開光環陪跑；其他寵物解鎖後站在右下角幫你打。
             </p>
           )}
+          <div className="mt-3 flex items-center gap-3 rounded-2xl bg-[var(--surface)] p-3 text-sm">
+            <p className="min-w-0 flex-1 leading-6 text-[var(--dim)]">
+              寵物投資可重置：全部已解鎖寵物等級退回 Lv.1，升級花的肉球幣全額退還（LULU 以半價計，含 Lv.18 究極體／Lv.30 超究極體的投資）；
+              <b className="text-[var(--text)]">解鎖保留、解鎖費不退</b>，上場中的寵物照樣上場（變 Lv.1）。
+              {petRefundTotal > 0
+                ? <>目前可退 <b className="text-pink-300">🐾 {petRefundTotal}</b>。</>
+                : "目前沒有可退的升級肉球幣。"}
+            </p>
+            <button
+              type="button"
+              disabled={petRefundTotal <= 0}
+              aria-label="重置寵物投資"
+              className="shrink-0 rounded-xl bg-black/30 px-3 py-2.5 font-black disabled:opacity-40"
+              onClick={() => setConfirmPetReset(true)}
+            >
+              重置寵物投資
+            </button>
+          </div>
           {(["attack", "buff", "balanced"] as const).map((role) => (
             <div key={role}>
               <h2 className="mt-5 text-base font-black">
@@ -4633,7 +5129,7 @@ export function App() {
                             <span className="ml-1.5 rounded-md bg-black/40 px-1.5 py-0.5 text-xs font-bold text-[var(--dim)]">
                               {def.roleLabel}
                             </span>
-                            {def.unlockStars === 0 && (
+                            {def.unlockCoins === 0 && (
                               <span className="ml-1.5 rounded-md bg-emerald-500/25 px-1.5 py-0.5 text-xs font-black text-emerald-300">
                                 免費解鎖
                               </span>
@@ -4644,32 +5140,59 @@ export function App() {
                           {lv > 0 ? (
                             <>
                               <p className="mt-1 text-sm font-black">
-                                Lv.{lv}・{petStage(lv).label}
+                                Lv.{lv}・{petStage(lv, id).label}
                                 {lv < PET_MAX_LV && (
                                   <span className="ml-1 text-xs font-bold text-[var(--dim)]">
-                                    （Lv.4 成長／Lv.7 進化／Lv.10 完全體）
+                                    {id === "guineaPig" ? "（Lv.4 成長／Lv.7 進化／Lv.10 完全體，之後光環持續成長）" : "（Lv.4 成長／Lv.7 進化／Lv.10 完全體／Lv.18 究極體／Lv.30 超究極體）"}
                                   </span>
                                 )}
                               </p>
-                              <div className="mt-1 flex gap-1" aria-label={`${def.name} 等級`}>
-                                {Array.from({ length: PET_MAX_LV }, (_, i) => (
+                              <div
+                                className="relative mt-1.5 h-2.5 rounded-full bg-black/50"
+                                role="img"
+                                aria-label={`${def.name} 等級 Lv.${lv} / ${PET_MAX_LV}`}
+                              >
+                                <span
+                                  className="absolute inset-y-0 left-0 rounded-full"
+                                  style={{ width: `${(lv / PET_MAX_LV) * 100}%`, background: def.color }}
+                                />
+                                {[4, 7, 10, 18, 30].map((mark) => (
                                   <span
-                                    key={i}
-                                    className="h-2 w-3.5 rounded-full"
-                                    style={{ background: i < lv ? def.color : "rgba(0,0,0,0.5)" }}
+                                    key={mark}
+                                    className="absolute top-1/2 h-3.5 w-1 -translate-x-1/2 -translate-y-1/2 rounded-full"
+                                    style={{
+                                      left: `${(mark / PET_MAX_LV) * 100}%`,
+                                      background: lv >= mark ? "#fff7d6" : "rgba(255,255,255,0.35)",
+                                      boxShadow: lv >= mark ? `0 0 6px ${def.color}` : undefined,
+                                    }}
                                   />
                                 ))}
                               </div>
+                              <p className="mt-0.5 text-[11px] font-bold text-[var(--dim)]">
+                                Lv.{lv} / {PET_MAX_LV}
+                                {id === "guineaPig"
+                                  ? "・LULU 不進化究極體，光環持續成長"
+                                  : lv < 18
+                                    ? `・距究極體 Lv.18 還差 ${18 - lv} 級`
+                                    : lv < 30
+                                      ? `・距超究極體 Lv.30 還差 ${30 - lv} 級`
+                                      : "・超究極體達成"}
+                              </p>
                               <p className="mt-1.5 text-xs leading-5">{petEffectText(id, lv)}</p>
                               {lv < PET_MAX_LV && (
-                                <p className="text-xs leading-5 text-[var(--dim)]">
-                                  下一級：{petEffectText(id, lv + 1)}
+                                <p className={`text-xs leading-5 ${id !== "guineaPig" && (lv + 1 === 18 || lv + 1 === 30) ? "font-black text-orange-300" : "text-[var(--dim)]"}`}>
+                                  {id !== "guineaPig" && lv + 1 === 18
+                                    ? `下一級進化🔥究極體${id === "fireDragon" ? "（換熔岩龍形態＋新增火焰激光）" : id === "rockGiant" ? "（基礎投石強化＋新增進階輔助技能大地守護，圖待補先以光效呈現）" : id === "thunderBird" ? "（換究極體形態＋基礎連鎖強化）" : "（換究極體形態＋新增進階輔助技能）"}：`
+                                    : id !== "guineaPig" && lv + 1 === 30
+                                      ? `下一級進化🔥超究極體${id === "fireDragon" ? "（激光更粗更痛）" : id === "rockGiant" ? "（投石與大地守護再強化＋雙光環）" : id === "thunderBird" ? "（換超究極體形態＋基礎連鎖再強化）" : "（換超究極體形態＋進階輔助技能強化）"}：`
+                                      : "下一級："}
+                                  {petEffectText(id, lv + 1)}
                                 </p>
                               )}
                             </>
                           ) : (
                             <p className="mt-1 text-xs leading-5 text-[var(--dim)]">
-                              解鎖條件：★ {def.unlockStars}
+                              解鎖條件：🐾 {def.unlockCoins} 肉球幣
                               {def.unlockChapter > 0 && `＋通關 ${def.unlockChapter} 章（目前 ${save.clearedChapter} 章）`}
                               <br />Lv.1 效果：{petEffectText(id, 1)}
                             </p>
@@ -4680,13 +5203,13 @@ export function App() {
                         {lv === 0 ? (
                           <button
                             type="button"
-                            disabled={!chapterOk || save.stars < def.unlockStars}
+                            disabled={!chapterOk || save.petCoins < def.unlockCoins}
                             aria-label={`解鎖寵物 ${def.name}`}
                             className="flex-1 rounded-xl bg-amber-500 py-2.5 font-black text-black disabled:opacity-40"
                             onClick={() => {
-                              if (!chapterOk || save.stars < def.unlockStars) return;
+                              if (!chapterOk || save.petCoins < def.unlockCoins) return;
                               updateSave({
-                                stars: save.stars - def.unlockStars,
+                                petCoins: save.petCoins - def.unlockCoins,
                                 pets: { ...save.pets, [id]: 1 },
                                 equippedPet: id,
                               });
@@ -4695,9 +5218,9 @@ export function App() {
                           >
                             {!chapterOk
                               ? `🔒 先通關 ${def.unlockChapter} 章`
-                              : save.stars < def.unlockStars
-                                ? `星星不足（★ ${def.unlockStars}）`
-                                : `解鎖並上場（★ ${def.unlockStars}）`}
+                              : save.petCoins < def.unlockCoins
+                                ? `肉球幣不足（🐾 ${def.unlockCoins}）`
+                                : `解鎖並上場（🐾 ${def.unlockCoins}）`}
                           </button>
                         ) : (
                           <>
@@ -4715,19 +5238,19 @@ export function App() {
                             </button>
                             <button
                               type="button"
-                              disabled={upCost === null || save.stars < upCost}
+                              disabled={upCost === null || save.petCoins < upCost}
                               aria-label={`升級寵物 ${def.name}`}
                               className="flex-1 rounded-xl bg-black/30 py-2.5 font-black disabled:opacity-40"
                               onClick={() => {
-                                if (upCost === null || save.stars < upCost) return;
+                                if (upCost === null || save.petCoins < upCost) return;
                                 updateSave({
-                                  stars: save.stars - upCost,
+                                  petCoins: save.petCoins - upCost,
                                   pets: { ...save.pets, [id]: lv + 1 },
                                 });
                                 if (!save.muted) beep(988, 0.16, "triangle", 0.06, 1480);
                               }}
                             >
-                              {upCost === null ? "已滿級・完全體" : `升級（★ ${upCost}）`}
+                              {upCost === null ? (id === "guineaPig" ? "已滿級・完全體" : "已滿級・超究極體") : save.petCoins < upCost ? `肉球幣不足（🐾 ${upCost}）` : id !== "guineaPig" && lv + 1 === 18 ? `進化究極體！（🐾 ${upCost}）` : id !== "guineaPig" && lv + 1 === 30 ? `進化超究極體！（🐾 ${upCost}）` : `升級（🐾 ${upCost}）`}
                             </button>
                           </>
                         )}
@@ -4739,8 +5262,59 @@ export function App() {
             </div>
           ))}
           <p className="mt-4 text-xs leading-5 text-[var(--dim)]">
-            寵物等級與上場選擇自動存在瀏覽器的 localStorage，舊存檔不受影響（LULU 會自動以 Lv.1 加入）。攻擊寵物只打已進場的龍段、傷害是普攻的輔助份額，不會把龍堵在出生點；LULU 不攻擊，光環增傷列在結算表的寵物列。
+            寵物等級與上場選擇自動存在瀏覽器的 localStorage，舊存檔不受影響（LULU 會自動以 Lv.1 加入）。攻擊寵物只打已進場的龍段，傷害隨主角攻擊、戰鬥中技能層數／多重／射速與章節一起成長（寵物已大幅強化、怪物血量調漲 1/3，攻擊型約佔總傷三到四成，結算表看得到占比），不會把龍堵在出生點；對鋼鐵龍段保留六成傷害（普攻只剩四分之一）。LULU 不攻擊，光環增傷列在結算表的寵物列。
           </p>
+          {confirmPetReset && (
+            <div
+              className="fixed inset-0 z-50 flex items-end justify-center bg-black/70 p-4 pb-safe sm:items-center"
+              role="dialog"
+              aria-modal="true"
+              aria-label="確認重置寵物投資"
+            >
+              <div className="w-full max-w-[420px] rounded-2xl bg-[var(--surface)] p-4 text-sm leading-6">
+                <h3 className="text-base font-black">重置寵物投資？</h3>
+                <p className="mt-1 text-[var(--dim)]">
+                  全部已解鎖寵物等級退回 <b className="text-[var(--text)]">Lv.1</b>，升級肉球幣全額退還；
+                  <b className="text-[var(--text)]">解鎖保留、解鎖費不退</b>，上場選擇不變。
+                </p>
+                <ul className="mt-2 space-y-1">
+                  {petRefundRows.map((row) => (
+                    <li key={row.id} className="flex justify-between gap-2">
+                      <span style={{ color: PETS[row.id].color }}>
+                        {PETS[row.id].emoji} {PETS[row.id].name} Lv.{row.lv} → Lv.1
+                      </span>
+                      <span className="font-bold text-pink-300">退 🐾 {row.refund}</span>
+                    </li>
+                  ))}
+                </ul>
+                <p className="mt-2 font-black">共退還 🐾 {petRefundTotal} 肉球幣（目前 🐾 {save.petCoins} → 🐾 {save.petCoins + petRefundTotal}）</p>
+                <div className="mt-3 flex gap-2">
+                  <button
+                    type="button"
+                    className="flex-1 rounded-xl bg-black/30 py-2.5 font-black"
+                    onClick={() => setConfirmPetReset(false)}
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="確定重置寵物投資退肉球幣"
+                    className="flex-1 rounded-xl bg-amber-500 py-2.5 font-black text-black"
+                    onClick={() => {
+                      if (petRefundTotal <= 0) { setConfirmPetReset(false); return; }
+                      const pets = { ...save.pets };
+                      for (const id of PET_IDS) if ((pets[id] ?? 0) > 0) pets[id] = 1;
+                      updateSave({ petCoins: save.petCoins + petRefundTotal, pets });
+                      setConfirmPetReset(false);
+                      if (!save.muted) beep(880, 0.18, "triangle", 0.07, 1320);
+                    }}
+                  >
+                    確定重置退 🐾 {petRefundTotal}
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
         </section>
       ) : (
         <>
@@ -4836,7 +5410,7 @@ export function App() {
           {save.baseAttackLv >= 5 ? "）" : "）"}
         </p>
         {baseCost !== null && save.stars < baseCost && (
-          <p className="mt-2 text-xs text-[var(--dim)]">星星不足：通關章節可得星星（首次通關最多）。</p>
+          <p className="mt-2 text-xs text-[var(--dim)]">天賦星星不足：通關章節可得天賦星星（首次通關最多）；肉球幣不能拿來升天賦。</p>
         )}
       </div>
 
@@ -4854,7 +5428,7 @@ export function App() {
           <section>
             <h3 className="font-black text-[var(--text)]">兩種天賦</h3>
             <ul className="list-disc pl-5">
-              <li><b>基礎天賦（局外・永久）</b>：用星星升攻擊強化，每級初始攻擊 +14%，沒有減少冷卻。通關得星星，首次通關最多，重打也有少量，失敗依擊殺給少量。</li>
+              <li><b>基礎天賦（局外・永久）</b>：用★天賦星星升攻擊強化，每級初始攻擊 +14%，沒有減少冷卻。通關得天賦星星，首次通關最多，重打也有少量，失敗依擊殺給少量；寵物不用天賦星星，改用分開取得的🐾肉球幣（通關／重打／惡魔特殊關 x2／每 100 擊殺里程碑 🐾3）。</li>
               <li><b>戰鬥天賦（局內・每局重選）</b>：打死一定數量升等（第一次 6 隻，之後越來越多），戰鬥暫停三選一，可重抽一次。一局約升 13 等。</li>
               <li>
                 卡片顏色看稀有度：
@@ -4886,7 +5460,7 @@ export function App() {
             <h3 className="font-black text-[var(--text)]">階段事件（約每 50 秒換一階段）</h3>
             <ul className="list-disc pl-5">
               <li>疾風龍群⚡：龍速大幅提升、疾風段血較低；鋼鐵護衛🛡：鋼鐵段擋普通攻擊，留技能打；惡魔炮擊😈：火球頻繁，看紅線閃；寶箱龍🎁：限時打爆得三選一＋★3；分裂龍✂：打爆變兩小段加速；護盾祭司✨：給鄰段護盾，先集火祭司；精英龍王👑：血量 6 倍，打爆得三選一＋★5；詛咒龍段☠：限時打爆全場龍減速 3.5 秒，放著不管詛咒爆發全龍加速 8 秒。階段擊殺達標另有階段獎勵三選一，連殺有計數。</li>
-              <li>惡魔特殊關：正式章節不會再隨機出現惡魔關；改為主畫面章節下方的主動挑戰入口（通關第 1 章後解鎖），以目前已通關的最高章強度開打，先跳 WARNING、地獄背景、約四分之一龍段惡魔化（血量 1.5 倍、火球頻繁），獎勵星星 x2，失敗不影響正式進度、通關也不推進章節。</li>
+              <li>惡魔特殊關：正式章節不會再隨機出現惡魔關；改為主畫面章節下方的主動挑戰入口（通關第 1 章後解鎖），以目前已通關的最高章強度開打，先跳 WARNING、地獄背景、約四分之一龍段惡魔化（血量 1.5 倍、火球頻繁），獎勵天賦星星與肉球幣 x2，失敗不影響正式進度、通關也不推進章節。</li>
             </ul>
             <h3 className="font-black text-[var(--text)]">特殊龍段</h3>
             <ul className="list-disc pl-5">
@@ -4897,15 +5471,15 @@ export function App() {
           <section>
             <h3 className="font-black text-[var(--text)]">寵物夥伴（主畫面「🐾 寵物」頁）</h3>
             <ul className="list-disc pl-5">
-              <li><b>攻擊型</b>：小火龍（★30，每 2.4 秒噴火燒密集處一圈）、雷鳥（★100＋通關 2 章，每 3 秒閃電連鎖多段）。</li>
-              <li><b>Buff 型</b>：天竺鼠LULU（免費、開局解鎖，只有光環不會攻擊：攻擊／射速／結算星星小幅提升，升級半價；戰鬥中在底部左右跑、偶爾停下吃瓜子）、花精靈（★30，光環攻擊＋射速）、石像鬼（★100＋通關 2 章，全場龍減速、綠球磁吸、定期護盾）。</li>
-              <li><b>均衡型</b>：小機器人（★30，常駐射擊＋定期縮短技能冷卻）、貓頭鷹（★80＋通關 1 章，俯衝龍頭＋暴擊與星星加成）、岩石巨人（均衡／坦克型，★120＋通關 3 章，每 3.2 秒投石密集處範圍傷害＋命中減速 50%，開局護盾 +1 且定期補盾擋紅球／火球懲罰一次）。</li>
-              <li>裝備一隻上場，固定站在畫面右下角默默自動出手（不跟隨主角、不擋技能鈕；大小與位置固定，主角移動靠近也不縮小不移位、保持不透明；戰鬥中背面待機、出手朝龍播攻擊動作）；LULU 例外，照自己的路線在畫面底部左右跑／吃瓜子，主角移動不影響她的大小與位置（保持不透明）。星星升級至 Lv.10，Lv.4 成長星光／Lv.7 進化光翼／Lv.10 完全體光環。寵物傷害在結算表獨立一列（花精靈與 LULU 列光環增傷份額）。</li>
+              <li><b>攻擊型</b>：小火龍（🐾30，每 2.2 秒噴火燒密集處一圈）、雷鳥（🐾100＋通關 2 章，每 2.8 秒閃電連鎖多段）。</li>
+              <li><b>Buff 型</b>：天竺鼠LULU（免費、開局解鎖，只有光環不會攻擊：攻擊／射速／結算天賦星星小幅提升，升級肉球幣半價；戰鬥中在底部左右跑、偶爾停下吃瓜子）、花精靈（🐾30，光環攻擊＋射速）、石像鬼（🐾100＋通關 2 章，全場龍減速、綠球磁吸、定期護盾）。</li>
+              <li><b>均衡型</b>：小機器人（🐾30，常駐射擊＋定期縮短技能冷卻）、貓頭鷹（🐾80＋通關 1 章，俯衝龍頭＋暴擊與天賦星星加成）、岩石巨人（均衡／坦克型，🐾120＋通關 3 章，每 3 秒投石密集處範圍傷害＋命中減速 50%，開局護盾 +1 且定期補盾擋紅球／火球懲罰一次）。</li>
+              <li>裝備一隻上場，固定站在畫面右下角默默自動出手（不跟隨主角、不擋技能鈕；大小與位置固定，主角移動靠近也不縮小不移位、保持不透明；戰鬥中背面待機、出手朝龍播攻擊動作）；LULU 例外，照自己的路線在畫面底部左右跑／吃瓜子，主角移動不影響她的大小與位置（保持不透明）。肉球幣升級至 Lv.30，Lv.4 成長星光／Lv.7 進化光翼／Lv.10 完全體光環／Lv.18 究極體火焰光環（數值跳升）／Lv.30 超究極體雙光環。Lv.18 究極體／Lv.30 超究極體（LULU 除外，她不進化、光環持續成長）：小火龍換熔岩龍形態＋究極技能「火焰激光」（每噴火 4 次後放激光柱，維持 3 秒、每秒跳傷一次共 3 跳）；雷鳥／花精靈／石像鬼／小機器人／貓頭鷹換究極體／超究極體形態，岩石巨人圖待補先以放大＋光效呈現。其他寵物先不做進階攻擊技能、改強化基礎攻擊（雷鳥連鎖跳躍增加＋冷卻縮短，機器人／貓頭鷹／岩石巨人基礎傷害跳升），有輔助招式的 Lv.18 新增進階輔助技能、Lv.30 再強化：花精靈「繁花祝福」（定期光環翻倍＋護盾）、石像鬼「石化凝視」（定期全場減速 50%＋護盾，純輔助無傷害）、小機器人「超頻校準」（每縮短冷卻 4 次後所有技能冷卻大幅縮短）、貓頭鷹「月夜增益」（每俯衝 4 次後數秒攻擊＋暴擊大增）、岩石巨人「大地守護」（每投石 4 次後護盾補滿＋全場減速）。寵物已大幅強化（傷害約 2.2 倍、光環約 2 倍），怪物血量同步調漲 1/3；寵物傷害隨主角攻擊、戰鬥中技能層數／多重／射速與章節成長（對鋼鐵段保留六成傷害），在結算表獨立一列（花精靈與 LULU 列光環增傷份額，火焰激光傷害計入寵物列）。寵物頁可重置投資：全部等級退回 Lv.1、升級肉球幣全額退還，解鎖保留（解鎖費不退）。</li>
             </ul>
           </section>
           <section>
             <h3 className="font-black text-[var(--text)]">存檔</h3>
-            <p>星星、基礎天賦、通關章節、所選職業與寵物（等級＋上場選擇）自動存在瀏覽器的 localStorage，重開接續（每台裝置／每個瀏覽器各自一份，清除瀏覽資料會一起清掉）。戰鬥中天賦每局重新選。</p>
+            <p>天賦星星、肉球幣、基礎天賦、通關章節、所選職業與寵物（等級＋上場選擇）自動存在瀏覽器的 localStorage，重開接續（每台裝置／每個瀏覽器各自一份，清除瀏覽資料會一起清掉）。戰鬥中天賦每局重新選。</p>
           </section>
         </div>
       </details>

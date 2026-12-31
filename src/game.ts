@@ -166,6 +166,9 @@ export interface ChapterInfo {
   speed: number;
   firstClearStars: number;
   replayStars: number;
+  /** Pet currency （肉球幣） is earned separately from talent stars. */
+  firstClearPetCoins: number;
+  replayPetCoins: number;
 }
 
 export function chapterInfo(chapter: number): ChapterInfo {
@@ -185,6 +188,8 @@ export function chapterInfo(chapter: number): ChapterInfo {
     speed: Math.min(29, 23.5 + ch * 0.8),
     firstClearStars: 26 + ch * 6,
     replayStars: 8 + ch,
+    firstClearPetCoins: 26 + ch * 6,
+    replayPetCoins: 8 + ch,
   };
 }
 
@@ -195,11 +200,14 @@ export function chapterInfo(chapter: number): ChapterInfo {
  *  ~4.8K in ch1) on the same scale as stacked-skill damage growth
  *  (skill layers 1.55-1.7x each, set multiplier, burst window), so
  *  late HP visibly grows with your skill damage instead of +100.
- *  Basic attack alone stalls late; a stacked build bursts through. */
+ *  Basic attack alone stalls late; a stacked build bursts through.
+ *  Monster HP is x4/3 overall (+1/3) to match the greatly buffed
+ *  pets: analytic sim keeps clear time within ~±10% at typical pet
+ *  levels, with Lv.18/30 ultimates as the earned speedup. */
 export function segmentHp(chapter: number, index: number, total: number): number {
   const info = chapterInfo(chapter);
   const t = total <= 1 ? 0 : index / (total - 1);
-  return Math.round(info.baseHp * Math.pow(40, t));
+  return Math.round(info.baseHp * Math.pow(40, t) * (4 / 3));
 }
 
 // ---------------------------------------------------------- battle talents
@@ -668,8 +676,8 @@ export interface PetDef {
   emoji: string;
   color: string;
   desc: string;
-  /** Stars to unlock (level 1). */
-  unlockStars: number;
+  /** 肉球幣 (pet coins) to unlock (level 1); talent stars never pay for pets. */
+  unlockCoins: number;
   /** Cleared chapters required before it can be unlocked. */
   unlockChapter: number;
 }
@@ -678,66 +686,126 @@ export const PETS: Record<PetId, PetDef> = {
   guineaPig: {
     id: "guineaPig", name: "天竺鼠LULU", role: "buff", roleLabel: "Buff 型・免費",
     emoji: "🐹", color: "#f0b35e",
-    desc: "免費寵物、開局就解鎖：不會攻擊，只開光環（攻擊／射速／結算星星小幅提升，升級星星半價）；戰鬥中在畫面底部左右跑來跑去，偶爾停下吃瓜子，主角靠近會淡出不擋視線",
-    unlockStars: 0, unlockChapter: 0,
+    desc: "免費寵物、開局就解鎖：不會攻擊，只開光環（攻擊／射速／結算天賦星星提升，升級肉球幣半價）；LULU 不會進化究極體／超究極體，升級就是光環持續變強；戰鬥中在畫面底部左右跑來跑去，偶爾停下吃瓜子",
+    unlockCoins: 0, unlockChapter: 0,
   },
   fireDragon: {
     id: "fireDragon", name: "小火龍", role: "attack", roleLabel: "攻擊型",
     emoji: "🐲", color: "#f97316",
-    desc: "固定右下角自動噴火，燒怪物密集處一整圈範圍傷害",
-    unlockStars: 30, unlockChapter: 0,
+    desc: "固定右下角自動噴火，燒怪物密集處一整圈範圍傷害；Lv.18 究極體換上熔岩龍形態並新增究極技能「火焰激光」（每噴火 4 次釋放一次，激光柱維持 3 秒、每秒跳傷一次），Lv.30 超究極體激光更粗更痛",
+    unlockCoins: 30, unlockChapter: 0,
   },
   thunderBird: {
     id: "thunderBird", name: "雷鳥", role: "attack", roleLabel: "攻擊型",
     emoji: "🦅", color: "#facc15",
-    desc: "自動放閃電，從龍頭連鎖跳向附近多段，傷害逐跳衰減",
-    unlockStars: 100, unlockChapter: 2,
+    desc: "自動放閃電，從龍頭連鎖跳向附近多段，傷害逐跳衰減；Lv.18 究極體換上究極體形態、基礎連鎖強化（跳躍段數增加、冷卻縮短、傷害跳升，先不做進階攻擊技能），Lv.30 超究極體換上超究極體形態、連鎖再強化",
+    unlockCoins: 100, unlockChapter: 2,
   },
   flowerFairy: {
     id: "flowerFairy", name: "花精靈", role: "buff", roleLabel: "Buff 型",
     emoji: "🧚", color: "#f9a8d4",
-    desc: "不打怪，專心光環：全程攻擊與射速提升",
-    unlockStars: 30, unlockChapter: 0,
+    desc: "不打怪，專心光環：全程攻擊與射速大幅提升；Lv.18 究極體換上究極體形態並新增進階輔助技能「繁花祝福」（定期讓光環效果翻倍數秒並補護盾），Lv.30 超究極體換上超究極體形態、祝福更久更強",
+    unlockCoins: 30, unlockChapter: 0,
   },
   gargoyle: {
     id: "gargoyle", name: "石像鬼", role: "buff", roleLabel: "Buff 型",
     emoji: "🗿", color: "#94a3b8",
-    desc: "威壓全場龍減速、綠球磁吸範圍大增，並定期給你護盾擋火球／紅球",
-    unlockStars: 100, unlockChapter: 2,
+    desc: "威壓全場龍減速、綠球磁吸範圍大增，並定期給你護盾擋火球／紅球；Lv.18 究極體換上究極體形態並新增進階輔助技能「石化凝視」（定期全場龍減速 50% 數秒並補護盾），Lv.30 超究極體換上超究極體形態、凝視更久",
+    unlockCoins: 100, unlockChapter: 2,
   },
   robot: {
     id: "robot", name: "小機器人", role: "balanced", roleLabel: "均衡型",
     emoji: "🤖", color: "#38bdf8",
-    desc: "像槍手大招的飛行機器人但常駐：自動射擊追打最近龍段，並定期縮短所有技能冷卻",
-    unlockStars: 30, unlockChapter: 0,
+    desc: "像槍手大招的飛行機器人但常駐：自動射擊追打最近龍段，並定期縮短所有技能冷卻；Lv.18 究極體換上究極體形態、基礎射擊強化並新增進階輔助技能「超頻校準」（每縮短冷卻 4 次後大幅縮短所有技能冷卻，先不做進階攻擊技能），Lv.30 超究極體換上超究極體形態、校準更強",
+    unlockCoins: 30, unlockChapter: 0,
   },
   owl: {
     id: "owl", name: "貓頭鷹", role: "balanced", roleLabel: "均衡型",
     emoji: "🦉", color: "#a78bfa",
-    desc: "定期俯衝啄擊龍頭，並提升暴擊率與過關星星、寶箱／精英額外星星",
-    unlockStars: 80, unlockChapter: 1,
+    desc: "定期俯衝啄擊龍頭，並提升暴擊率與過關天賦星星、寶箱／精英額外星星；Lv.18 究極體換上究極體形態、基礎俯衝強化並新增進階輔助技能「月夜增益」（每俯衝 4 次後數秒內攻擊與暴擊率大增，先不做進階攻擊技能），Lv.30 超究極體換上超究極體形態、增益更久更強",
+    unlockCoins: 80, unlockChapter: 1,
   },
   rockGiant: {
     id: "rockGiant", name: "岩石巨人", role: "balanced", roleLabel: "均衡／坦克型",
     emoji: "🪨", color: "#c9a86a",
-    desc: "坦克站樁：舉石投向怪物密集處，範圍傷害＋命中減速，並定期補護盾擋紅球／火球",
-    unlockStars: 120, unlockChapter: 3,
+    desc: "坦克站樁：舉石投向怪物密集處，範圍傷害＋命中減速，並定期補護盾擋紅球／火球；Lv.18 究極體基礎投石強化並新增進階輔助技能「大地守護」（每投石 4 次後補滿護盾並讓全場龍減速，先不做進階攻擊技能；究極體圖待補，先以放大＋光效呈現），Lv.30 超究極體投石與守護再強化",
+    unlockCoins: 120, unlockChapter: 3,
   },
 };
 export const PET_IDS: PetId[] = [
   "guineaPig", "fireDragon", "thunderBird", "flowerFairy", "gargoyle",
   "robot", "owl", "rockGiant",
 ];
-export const PET_MAX_LV = 10;
-/** Star cost to raise a pet from lv to lv+1 (null at max).
- *  天竺鼠LULU is the free starter pet: upgrades cost half. */
+export const PET_MAX_LV = 30;
+/** 肉球幣 cost to raise a pet from lv to lv+1 (null at max).
+ *  天竺鼠LULU is the free starter pet: upgrades cost half. The curve
+ *  to Lv.10 is unchanged (12 + 9/lv, so old investment/refund maths
+ *  still matches what was actually paid); past Lv.10 it extends at a
+ *  gentler +6/lv toward 究極體 Lv.18 and 超究極體 Lv.30
+ *  (Lv.1->18 totals 1473 coins, Lv.1->30 totals 3633). */
 export function petUpgradeCost(lv: number, id?: PetId): number | null {
   if (lv < 1 || lv >= PET_MAX_LV) return null;
-  const cost = 12 + lv * 9;
+  const cost = lv < 10 ? 12 + lv * 9 : 93 + (lv - 9) * 6;
   return id === "guineaPig" ? Math.ceil(cost / 2) : cost;
 }
-/** Evolution stage by level: appearance grows at Lv.4 / 7 / 10. */
-export function petStage(lv: number): { stage: number; label: string } {
+/** 肉球幣 refunded when a pet's level investment is reset back to Lv.1:
+ *  every upgrade step actually paid (Lv.1->2 ... ->lv), LULU at her
+ *  half price. Unlock fees are NOT part of this — resetting keeps the
+ *  pet unlocked at Lv.1. */
+export function petLevelRefund(id: PetId, lv: number): number {
+  let refund = 0;
+  for (let step = 1; step < Math.min(PET_MAX_LV, lv); step += 1) {
+    refund += petUpgradeCost(step, id) ?? 0;
+  }
+  return refund;
+}
+/** Evolution stage by level: appearance grows at Lv.4 / 7 / 10, then
+ *  究極體 at Lv.18 and 超究極體 at Lv.30 for every pet. */
+/** Total ever spent on pets (unlock fees + every upgrade step).
+ *  Used once by the currency-split migration: old saves paid this in
+ *  talent stars, so it is refunded to talent stars in full. */
+export function petInvestmentTotal(pets: Partial<Record<PetId, number>>): number {
+  let total = 0;
+  for (const id of PET_IDS) {
+    const lv = pets[id] ?? 0;
+    if (lv > 0) total += PETS[id].unlockCoins + petLevelRefund(id, lv);
+  }
+  return total;
+}
+
+/** 肉球幣 earned from one finished run, separate from talent stars:
+ *  clear / replay base + kill milestone (every 100 kills), demon
+ *  special stage win doubles everything, a loss still pays a little. */
+export function petCoinReward(opts: {
+  chapter: number; win: boolean; firstClear: boolean; demonStage: boolean; kills: number;
+}): { total: number; base: number; milestone: number; doubled: boolean } {
+  const info = chapterInfo(opts.chapter);
+  const base = opts.win
+    ? (opts.firstClear ? info.firstClearPetCoins : info.replayPetCoins)
+    : Math.min(4, Math.floor(opts.kills / 75));
+  const milestone = Math.floor(opts.kills / 100) * 3;
+  const doubled = opts.win && opts.demonStage;
+  return { total: (base + milestone) * (doubled ? 2 : 1), base, milestone, doubled };
+}
+
+/** 肉球幣 back-pay for the currency-split migration: the first-clear
+ *  pet reward of every chapter already cleared, as if pet currency
+ *  had been separate from the start. Pets keep their unlock/level. */
+export function petCoinsForClearedChapters(clearedChapter: number): number {
+  let total = 0;
+  for (let ch = 1; ch <= Math.max(0, clearedChapter); ch += 1) {
+    total += chapterInfo(ch).firstClearPetCoins;
+  }
+  return total;
+}
+
+export function petStage(lv: number, id?: PetId): { stage: number; label: string } {
+  // 天竺鼠LULU never evolves into 究極體/超究極體: she stays 完全體
+  // and her aura simply keeps growing with level.
+  if (id !== "guineaPig") {
+    if (lv >= 30) return { stage: 5, label: "超究極體" };
+    if (lv >= 18) return { stage: 4, label: "究極體" };
+  }
   if (lv >= 10) return { stage: 3, label: "完全體" };
   if (lv >= 7) return { stage: 2, label: "進化" };
   if (lv >= 4) return { stage: 1, label: "成長" };
@@ -746,10 +814,15 @@ export function petStage(lv: number): { stage: number; label: string } {
 
 /** Numeric effect of a pet at a level — single source for the battle
  *  engine and the pet page text, so what the card says is what happens.
- *  Pet damage is a modest share of basic DPS (spread / periodic), so a
- *  pet helps without pinning the dragon at the spawn point; attack pets
- *  target the front / densest area already on the path, never the
- *  not-yet-entered tail. */
+ *  Pet damage is tuned for presence, not decoration: attack pets land
+ *  around a tenth-plus of total damage, balanced pets a bit less, and
+ *  the engine multiplies pet hits by a growth factor that tracks the
+ *  hero's in-run build (skill layers / multi-shot / fire rate) and the
+ *  chapter, on top of current attack — so pets keep up late instead of
+ *  tickling thousand-HP tails. They still target the front / densest
+ *  area already on the path (never the not-yet-entered tail), so the
+ *  dragon is helped back but never pinned at the spawn point. Buff
+ *  auras are unchanged. */
 export interface PetPower {
   /** Seconds between auto actions (attack pets / robot / owl). */
   cd: number;
@@ -766,43 +839,165 @@ export interface PetPower {
   refund: number;
   critPct: number;
   starPct: number;
+  /** 小火龍究極技能「火焰激光」(Lv.18+): damage per 1-second tick as a
+   *  multiple of current attack, and the pillar's half-width in px.
+   *  0 below Lv.18 (no laser yet). */
+  laserMul: number;
+  laserHalfW: number;
+  /** Lv.18+ advanced skill (stronger at Lv.30), all zero below Lv.18.
+   *  Only 小火龍 has an advanced ATTACK skill （火焰激光， laser fields
+   *  above); the other pets get no advanced attack skill for now —
+   *  their basic attack is strengthened at Lv.18/30 instead, and pets
+   *  with an auxiliary move gain an advanced AUXILIARY skill:
+   *  花精靈繁花祝福 ultMul=aura factor, ultCd/ultDur;
+   *  石像鬼石化凝視 ultMul=slow %, ultCd/ultDur;
+   *  小機器人超頻校準 ultMul=extra cooldown refund seconds,
+   *    ultCount=basic refunds needed (4);
+   *  貓頭鷹月夜增益 ultMul=attack +%, ultCount=crit +%, ultDur,
+   *    triggered after every 4 dives;
+   *  岩石巨人大地守護 ultMul=slow %, ultCount=throws needed (4),
+   *    ultDur. 雷鳥 (pure attack, no auxiliary move) stays all zero. */
+  ultMul: number;
+  ultCount: number;
+  ultCd: number;
+  ultDur: number;
 }
 export function petPower(id: PetId, lv: number): PetPower {
-  const t = Math.max(0, Math.min(PET_MAX_LV, lv) - 1);
+  const rawT = Math.max(0, Math.min(PET_MAX_LV, lv) - 1);
+  // Past Lv.10 each level counts 0.55 of a level so Lv.18 究極體 /
+  // Lv.30 超究極體 keep growing without auras and multipliers running
+  // away. The two evolution milestones add a step on top: damage
+  // x1.15 at Lv.18 and x1.35 at Lv.30, aura percentages +2 / +5.
+  // LULU gets no milestone step (no 究極體 for her, aura only).
+  const t = rawT <= 9 ? rawT : 9 + (rawT - 9) * 0.55;
+  const dmgStep = id === "guineaPig" ? 1 : lv >= 30 ? 1.35 : lv >= 18 ? 1.15 : 1;
+  const auraStep = id === "guineaPig" ? 0 : lv >= 30 ? 5 : lv >= 18 ? 2 : 0;
+  // Pets are greatly buffed overall (damage x2.2, auras roughly x2)
+  // against monster HP x4/3: analytic sim (hero DPS/atk 5/22/80
+  // early/mid/late) puts clear time at x0.96-1.14 of before at
+  // typical levels and x0.65-0.9 once Lv.18/30 ultimates are online
+  // — pets become co-main damage without collapsing run length.
+  const DMG_BUFF = 2.2;
+  const ult = lv >= 18;
+  const superUlt = lv >= 30;
   const base: PetPower = {
     cd: 0, mul: 0, radius: 0, jumps: 0, atkPct: 0, ratePct: 0,
     slowPct: 0, slowDur: 0, shieldCd: 0, refund: 0, critPct: 0, starPct: 0,
+    laserMul: 0, laserHalfW: 0, ultMul: 0, ultCount: 0, ultCd: 0, ultDur: 0,
   };
   switch (id) {
     case "guineaPig":
       // Free aura-only starter: weaker combat aura than the paid flower
-      // fairy, plus a small settlement-star bonus; never attacks.
+      // fairy, plus a settlement-star bonus; never attacks, never
+      // evolves into 究極體 — the aura just keeps growing (capped).
       return {
-        ...base, atkPct: 3.5 + 0.75 * t, ratePct: 3 + 0.65 * t,
-        starPct: 4 + 0.9 * t,
+        ...base,
+        atkPct: Math.min(30, (3.5 + 0.75 * t) * 1.6),
+        ratePct: Math.min(26, (3 + 0.65 * t) * 1.6),
+        starPct: Math.min(34, (4 + 0.9 * t) * 1.4),
       };
-    case "fireDragon":
-      return { ...base, cd: 2.4, mul: 0.55 + 0.09 * t, radius: 58 + 3 * t };
-    case "thunderBird":
-      return { ...base, cd: 3.0, mul: 0.7 + 0.1 * t, jumps: 4 + Math.floor(t / 3) };
+    case "fireDragon": {
+      const mul = (0.85 + 0.13 * t) * dmgStep * DMG_BUFF;
+      return {
+        ...base, cd: 2.2, mul,
+        radius: Math.min(96, 64 + 3 * t),
+        // 究極技能火焰激光： unlocked at Lv.18 究極體. The pillar stands
+        // 3 seconds and ticks once per second (3 ticks); each tick hits
+        // harder than one spray (x1.4, x1.7 at 超究極體 Lv.30) across
+        // a wider column, so the every-4-sprays laser is a real spike.
+        laserMul: ult ? mul * (superUlt ? 1.7 : 1.4) : 0,
+        laserHalfW: superUlt ? 58 : ult ? 46 : 0,
+        ultMul: ult ? (superUlt ? 1.7 : 1.4) : 0,
+      };
+    }
+    case "thunderBird": {
+      // Pure attack pet with no auxiliary move: no advanced attack
+      // skill for now. Instead the basic chain itself is strengthened
+      // at 究極體/超究極體 (bigger damage step than the generic one,
+      // +2/+4 jumps, shorter cooldown) so Lv.18/30 still feel like a
+      // real evolution without a separate advanced attack move.
+      const step = superUlt ? 1.6 : ult ? 1.35 : 1;
+      return {
+        ...base,
+        cd: superUlt ? 2.2 : ult ? 2.4 : 2.8,
+        mul: (0.95 + 0.14 * t) * step * DMG_BUFF,
+        jumps: 4 + Math.floor(t / 3) + (superUlt ? 4 : ult ? 2 : 0),
+      };
+    }
     case "flowerFairy":
-      return { ...base, atkPct: 6 + 1.2 * t, ratePct: 5 + 1.0 * t };
-    case "gargoyle":
-      return { ...base, slowPct: 4 + 0.7 * t, shieldCd: 30 - 1.5 * t };
-    case "robot":
-      return { ...base, cd: 0.9, mul: 0.32 + 0.045 * t, refund: 0.4 + 0.05 * t };
-    case "owl":
+      // 進階輔助技能繁花祝福： every ultCd seconds the aura is
+      // multiplied by ultMul for ultDur seconds and a shield is
+      // granted. (Her basic move is a continuous aura, so this is
+      // timer-based rather than every-4-casts.)
       return {
-        ...base, cd: 2.6, mul: 0.6 + 0.08 * t,
-        critPct: 4 + 0.8 * t, starPct: 8 + 1.5 * t,
+        ...base,
+        atkPct: Math.min(45, (6 + 1.2 * t + auraStep) * 1.7),
+        ratePct: Math.min(38, (5 + 1.0 * t + auraStep * 0.8) * 1.7),
+        ultMul: ult ? (superUlt ? 2.5 : 2) : 0,
+        ultCd: ult ? (superUlt ? 18 : 20) : 0,
+        ultDur: ult ? (superUlt ? 8 : 6) : 0,
       };
+    case "gargoyle":
+      // 進階輔助技能石化凝視 (auxiliary only, no damage): every ultCd
+      // seconds all on-path dragons are slowed ultMul% for ultDur
+      // seconds and a shield is granted. Timer-based: his basic
+      // auxiliary move is the periodic shield, which only actually
+      // grants when a charge was spent, so counting grants could
+      // starve the gaze for a whole run.
+      return {
+        ...base,
+        slowPct: Math.min(22, (4 + 0.7 * t + auraStep * 0.6) * 1.6),
+        shieldCd: Math.max(10, (30 - 1.5 * t) * 0.8),
+        ultMul: ult ? 50 : 0,
+        ultCd: ult ? (superUlt ? 20 : 24) : 0,
+        ultDur: ult ? (superUlt ? 5 : 4) : 0,
+      };
+    case "robot": {
+      // No advanced attack skill for now: basic shots get a bigger
+      // damage step at Lv.18/30, and his auxiliary move (cooldown
+      // refund) gains 進階輔助技能超頻校準 — after every 4 basic
+      // refunds, all skill cooldowns drop by a further ultMul seconds.
+      const step = superUlt ? 1.55 : ult ? 1.3 : 1;
+      return {
+        ...base, cd: 0.85, mul: (0.55 + 0.08 * t) * step * DMG_BUFF,
+        refund: Math.min(1.2, (0.4 + 0.05 * t) * 1.3),
+        ultMul: ult ? (superUlt ? 4.5 : 3) : 0,
+        ultCount: ult ? 4 : 0,
+      };
+    }
+    case "owl": {
+      // No advanced attack skill for now: basic dives get a bigger
+      // damage step at Lv.18/30, and her auxiliary side (crit/star
+      // buffs) gains 進階輔助技能月夜增益 — after every 4 dives,
+      // attack +ultMul% and crit +ultCount% for ultDur seconds.
+      const step = superUlt ? 1.55 : ult ? 1.3 : 1;
+      return {
+        ...base, cd: 2.4, mul: (1.15 + 0.16 * t) * step * DMG_BUFF,
+        critPct: Math.min(24, (4 + 0.8 * t + auraStep * 0.6) * 1.3),
+        starPct: Math.min(48, (8 + 1.5 * t + auraStep) * 1.2),
+        ultMul: ult ? (superUlt ? 15 : 10) : 0,
+        ultCount: ult ? (superUlt ? 22 : 15) : 0,
+        ultDur: ult ? (superUlt ? 7 : 5) : 0,
+      };
+    }
     case "rockGiant":
       // Tank: slower, smaller AoE than the fire dragon, but every hit
       // slows 50% and it keeps a shield up (start +1, periodic refill,
       // cap 2 — same shield that blocks red orbs / demon fireballs).
+      // No advanced attack skill for now: basic throws get a bigger
+      // damage step at Lv.18/30, and his auxiliary side (shield +
+      // slow) gains 進階輔助技能大地守護 — after every 4 throws,
+      // shields refill to full and all on-path dragons are slowed
+      // ultMul% for ultDur seconds.
+      const step = superUlt ? 1.65 : ult ? 1.35 : 1;
       return {
-        ...base, cd: 3.2, mul: 0.75 + 0.09 * t, radius: 52 + 2 * t,
-        slowDur: 1.6 + 0.15 * t, shieldCd: 34 - 1.6 * t,
+        ...base, cd: 3.0, mul: (1.05 + 0.13 * t) * step * DMG_BUFF,
+        radius: Math.min(84, 56 + 2 * t),
+        slowDur: Math.min(3.2, 1.6 + 0.15 * t),
+        shieldCd: Math.max(12, (34 - 1.6 * t) * 0.85),
+        ultMul: ult ? 50 : 0,
+        ultCount: ult ? 4 : 0,
+        ultDur: ult ? (superUlt ? 3 : 2) : 0,
       };
   }
 }
