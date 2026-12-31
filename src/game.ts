@@ -20,7 +20,8 @@ export interface ClassInfo {
   ult: { name: string; desc: string; cooldown: number };
   /** New manual skill (talent-acquired): mark / flashbang / sword array. */
   skill3: { name: string; desc: string; cooldown: number };
-  /** Optional auto-cast extra skill (gunner sniper rifle / mage chain lightning). */
+  /** Optional auto-cast extra skill (archer demon-hunter arrows /
+   *  gunner gatling gun / mage chain lightning). */
   extraSkill?: { name: string; desc: string; cooldown: number };
   /** Swordsman-only: basic projectile evolves after 3 enhancements. */
   evolves?: boolean;
@@ -31,7 +32,7 @@ export const CLASSES: Record<ClassId, ClassInfo> = {
     id: "archer",
     name: "弓箭手",
     projectile: "箭",
-    desc: "中規中矩，箭速快。貫穿與多重箭成型後清整條龍身。",
+    desc: "中規中矩，箭速快。貫穿與多重箭成型後清整條龍身，獵魔箭追蹤點殺惡魔與厚血段。",
     attack: 10,
     fireRate: 3.7,
     projectileSpeed: 560,
@@ -47,6 +48,11 @@ export const CLASSES: Record<ClassId, ClassInfo> = {
       desc: "手動釋放：標記最前方 6 段 6 秒，受傷 +50%，被標記者死亡時爆炸波及鄰段",
       cooldown: 12,
     },
+    extraSkill: {
+      name: "獵魔箭",
+      desc: "自動施放：6 發強力箭依序在腳下法陣出現（每發約 1.8 倍攻擊），集體飛入漩渦異空間，再在鎖定目標旁邊再次出現、全數同時攻擊那隻（逐發跳字）；優先鎖定惡魔段（對惡魔傷害 +50%），沒有惡魔則鎖定血量最高的龍段，無視前排阻擋，打死目標後還沒命中的箭直接換鎖下一個目標（同樣惡魔優先／最高血）；每發額外附加目標最大 HP 6%（6 發合計 36%，外加箭的基礎傷害全數）、左右相鄰段各扣自身最大 HP 3%／發（各合計 18%；只有附加傷害擴散，箭本體單體，附加與本體分開跳字）；強化加傷害／發數",
+      cooldown: 16,
+    },
     ult: {
       name: "暴風箭",
       desc: "手動釋放：腳下聚風成暴，向上全貫穿到畫面外——不論中間有幾條龍，整條直線上的龍段全部命中，巨額傷害",
@@ -57,7 +63,7 @@ export const CLASSES: Record<ClassId, ClassInfo> = {
     id: "gunner",
     name: "槍手",
     projectile: "子彈",
-    desc: "基礎單一手槍，射速最快。手榴彈、狙擊槍加大招飛行機器人，技能最齊全。",
+    desc: "基礎單一手槍，射速最快。手榴彈、格林機關槍加大招飛行機器人，技能最齊全。",
     attack: 9,
     fireRate: 4.8,
     projectileSpeed: 720,
@@ -69,9 +75,9 @@ export const CLASSES: Record<ClassId, ClassInfo> = {
       cooldown: 8,
     },
     extraSkill: {
-      name: "狙擊槍",
-      desc: "自動架起狙擊槍，單一直線高傷害，但彈道很細",
-      cooldown: 7,
+      name: "格林機關槍",
+      desc: "自動架設格林機關槍，朝怪物最密集的直線持續連發 3.6 秒，彈幕寬度約打 3~5 隻（每發約 0.7 倍攻擊、貫穿 1 段，子彈逐發飛出逐發跳字）；強化加傷害／持續／寬度",
+      cooldown: 12,
     },
     skill3: {
       name: "閃光彈",
@@ -80,7 +86,7 @@ export const CLASSES: Record<ClassId, ClassInfo> = {
     },
     ult: {
       name: "飛行機器人",
-      desc: "手動釋放：召喚兩台飛行機器人，持續一段時間機槍掃射；砲彈命中時小範圍濺射，濺射傷害與直擊相同",
+      desc: "手動釋放：召喚兩台飛行機器人，持續一段時間機槍掃射；砲彈命中時小範圍濺射，濺射傷害與直擊相同；每 3 次普攻每台額外射一發貫穿敵人的激光，傷害為普通砲彈 2.5 倍（鋼鐵段擋下），計入大招傷害",
       cooldown: 26,
     },
   },
@@ -102,7 +108,7 @@ export const CLASSES: Record<ClassId, ClassInfo> = {
     },
     skill3: {
       name: "御劍劍陣",
-      desc: "手動釋放：3 把飛劍結成劍陣飛入戰場，不規則斜向移動、碰牆反彈，碰牆第 3 次消散；每把劍碰到龍段各自斬擊扣血跳字，同一段被多把劍碰到就多次扣血，不圍繞主角。強化增加劍數（最多 6 把）、劍陣範圍、移動與旋轉速度（反彈次數不變）",
+      desc: "手動釋放：3 把飛劍結成劍陣，朝怪物最密集處丟出飛入戰場，不規則斜向移動、碰牆反彈，碰牆第 4 次消散；每把劍碰到龍段各自斬擊扣血跳字，同一段被多把劍碰到就多次扣血，不圍繞主角。強化增加劍數（最多 6 把）、劍陣範圍、移動與旋轉速度（反彈次數不變）",
       cooldown: 13,
     },
     ult: {
@@ -237,10 +243,12 @@ export interface BattleBuild {
   ultCdLv: number;
   /** Swordsman flying-sword enhancement count; 3 = evolved to sword-qi. */
   swordLv: number;
-  /** Gunner sniper rifle (third skill) + its enhancements. */
-  hasSniper: boolean;
-  sniperDmgLv: number;
-  sniperCdLv: number;
+  /** Auto-cast extra skill （獵魔箭 / 格林機關槍 / 閃電鏈） + enhancements.
+   *  extraUpLv: archer = shots/CD, gunner = duration/width/CD,
+   *  mage = cooldown. */
+  hasExtra: boolean;
+  extraDmgLv: number;
+  extraUpLv: number;
   hasSkill3: boolean;
   skill3Lv: number;
   /** Qualitative synergy talents (max 1 each). */
@@ -274,9 +282,9 @@ export function freshBuild(): BattleBuild {
     ultWidthLv: 0,
     ultCdLv: 0,
     swordLv: 0,
-    hasSniper: false,
-    sniperDmgLv: 0,
-    sniperCdLv: 0,
+    hasExtra: false,
+    extraDmgLv: 0,
+    extraUpLv: 0,
     hasSkill3: false,
     skill3Lv: 0,
     critBoom: false,
@@ -316,9 +324,9 @@ export type TalentId =
   | "ultwidth"
   | "ultcd"
   | "swordup"
-  | "sniper"
-  | "sniperdmg"
-  | "snipercd"
+  | "extra"
+  | "extradmg"
+  | "extraup"
   | "skill3"
   | "skill3up"
   | "critboom"
@@ -412,8 +420,8 @@ const MAXES: Partial<Record<TalentId, number>> = {
   ultwidth: 5,
   ultcd: 5,
   swordup: 3,
-  sniperdmg: 5,
-  snipercd: 5,
+  extradmg: 5,
+  extraup: 5,
   skill3up: 4,
   critboom: 1,
   chainlightning: 1,
@@ -442,9 +450,9 @@ function ownedCount(build: BattleBuild, id: TalentId): number {
     case "ultwidth": return build.ultWidthLv;
     case "ultcd": return build.ultCdLv;
     case "swordup": return build.swordLv;
-    case "sniper": return build.hasSniper ? 1 : 0;
-    case "sniperdmg": return build.sniperDmgLv;
-    case "snipercd": return build.sniperCdLv;
+    case "extra": return build.hasExtra ? 1 : 0;
+    case "extradmg": return build.extraDmgLv;
+    case "extraup": return build.extraUpLv;
     case "skill3": return build.hasSkill3 ? 1 : 0;
     case "skill3up": return build.skill3Lv;
     case "critboom": return build.critBoom ? 1 : 0;
@@ -573,7 +581,9 @@ export function availableTalents(
       `${cls.ult.name}・傷害疊層`,
       cls.id === "mage"
         ? `星辰殞落每段傷害 +70%（目前每段約 ${starTickMul(build.ultDmgLv).toFixed(1)} 倍攻擊、${starTicks} 段合計約 ${(starTickMul(build.ultDmgLv) * starTicks).toFixed(1)} 倍 → 每段約 ${starTickMul(build.ultDmgLv + 1).toFixed(1)} 倍、合計約 ${(starTickMul(build.ultDmgLv + 1) * starTicks).toFixed(1)} 倍，可重複疊至 5 層，計入技能集結）`
-        : `${cls.ult.name}傷害 +70%（可重複疊至 5 層，計入技能集結）`,
+        : cls.id === "gunner"
+          ? `飛行機器人傷害 +70%：普通砲彈與每 3 次普攻的貫穿激光（2.5 倍砲彈）同步提高，可重複疊至 5 層，計入技能集結`
+          : `${cls.ult.name}傷害 +70%（可重複疊至 5 層，計入技能集結）`,
       "技能疊層",
       "gold",
     );
@@ -604,11 +614,65 @@ export function availableTalents(
   }
 
   if (cls.extraSkill) {
-    if (!build.hasSniper) {
-      push("sniper", `取得技能：${cls.extraSkill.name}`, cls.extraSkill.desc, "技能", "blue");
+    if (!build.hasExtra) {
+      push(
+        "extra",
+        `取得技能：${cls.extraSkill.name}`,
+        `${cls.extraSkill.desc}（冷卻 ${cls.extraSkill.cooldown} 秒，自動施放）`,
+        "技能",
+        "blue",
+      );
+    } else if (cls.id === "archer") {
+      // 獵魔箭 numbers mirror the engine: each homing arrow 1.8x
+      // attack, x1.5/damage layer, +50% vs demons, plus true damage
+      // of 6% + 1.5%/damage layer of the target's max HP (neighbours
+      // half that fraction of their own max HP); 6 arrows base
+      // +1/up layer, cooldown 16s x0.92/up layer (long CD: the
+      // 36% max-HP strike must not fill the whole field).
+      const arrowMul = (dmgLv: number) => 1.8 * Math.pow(1.5, dmgLv);
+      const pct = (dmgLv: number) => 6 + dmgLv * 1.5;
+      const shots = (upLv: number) => 6 + upLv;
+      const cd = (upLv: number) => 16 * Math.pow(0.92, upLv);
+      push(
+        "extradmg",
+        "獵魔箭・傷害",
+        `每發箭傷害 +50%（目前每發約 ${arrowMul(build.extraDmgLv).toFixed(2)} 倍攻擊 → ${arrowMul(build.extraDmgLv + 1).toFixed(2)} 倍，打惡魔再 +50%，全數同時命中目標）、附加最大 HP 傷害每發 ${pct(build.extraDmgLv).toFixed(1)}% → ${pct(build.extraDmgLv + 1).toFixed(1)}%（${shots(build.extraUpLv)} 發合計 ${(pct(build.extraDmgLv) * shots(build.extraUpLv)).toFixed(0)}% → ${(pct(build.extraDmgLv + 1) * shots(build.extraUpLv)).toFixed(0)}%；左右鄰段各每發 ${(pct(build.extraDmgLv) / 2).toFixed(2)}% → ${(pct(build.extraDmgLv + 1) / 2).toFixed(2)}%，各合計 ${(pct(build.extraDmgLv) / 2 * shots(build.extraUpLv)).toFixed(0)}% → ${(pct(build.extraDmgLv + 1) / 2 * shots(build.extraUpLv)).toFixed(0)}%），可重複疊至 5 層，計入技能集結`,
+        "技能加強",
+        "blue",
+      );
+      push(
+        "extraup",
+        "獵魔箭・連段",
+        `齊射多 1 發（${shots(build.extraUpLv)} 發 → ${shots(build.extraUpLv + 1)} 發，附加最大 HP 合計同步增加：目標 ${(pct(build.extraDmgLv) * shots(build.extraUpLv)).toFixed(0)}% → ${(pct(build.extraDmgLv) * shots(build.extraUpLv + 1)).toFixed(0)}%、左右鄰段各 ${(pct(build.extraDmgLv) / 2 * shots(build.extraUpLv)).toFixed(0)}% → ${(pct(build.extraDmgLv) / 2 * shots(build.extraUpLv + 1)).toFixed(0)}%）、冷卻 -8%（${sec(cd(build.extraUpLv))} 秒 → ${sec(cd(build.extraUpLv + 1))} 秒）`,
+        "技能加強",
+        "blue",
+      );
+    } else if (cls.id === "gunner") {
+      // 格林機關槍 numbers mirror the engine: each bullet 0.7x
+      // attack, x1.5/damage layer, pierce 1; duration 3.6s +0.6s/up
+      // layer, barrage width 116px +22px/up layer (about 3-5
+      // segments across), cooldown 12s x0.92/up layer.
+      const bulletMul = (dmgLv: number) => 0.7 * Math.pow(1.5, dmgLv);
+      const dur = (upLv: number) => 3.6 + upLv * 0.6;
+      const width = (upLv: number) => 116 + upLv * 22;
+      const cd = (upLv: number) => 12 * Math.pow(0.92, upLv);
+      push(
+        "extradmg",
+        "格林機關槍・傷害",
+        `每發子彈傷害 +50%（目前每發約 ${bulletMul(build.extraDmgLv).toFixed(2)} 倍攻擊 → ${bulletMul(build.extraDmgLv + 1).toFixed(2)} 倍，可重複疊至 5 層，計入技能集結）`,
+        "技能加強",
+        "blue",
+      );
+      push(
+        "extraup",
+        "格林機關槍・持續與寬度",
+        `持續連發 +0.6 秒（${sec(dur(build.extraUpLv))} 秒 → ${sec(dur(build.extraUpLv + 1))} 秒）、彈幕寬度 +22（${width(build.extraUpLv)} → ${width(build.extraUpLv + 1)}，約打 3~5 隻再變寬）、冷卻 -8%（${sec(cd(build.extraUpLv))} 秒 → ${sec(cd(build.extraUpLv + 1))} 秒）`,
+        "技能加強",
+        "blue",
+      );
     } else {
-      push("sniperdmg", `${cls.extraSkill.name}・傷害`, `${cls.extraSkill.name}傷害 +50%`, "技能加強", "blue");
-      push("snipercd", `${cls.extraSkill.name}・冷卻`, `${cls.extraSkill.name}冷卻 -20%`, "技能加強", "blue");
+      push("extradmg", `${cls.extraSkill.name}・傷害`, `${cls.extraSkill.name}傷害 +50%`, "技能加強", "blue");
+      push("extraup", `${cls.extraSkill.name}・冷卻`, `${cls.extraSkill.name}冷卻 -20%`, "技能加強", "blue");
     }
   }
   if (!build.hasSkill3) {
@@ -618,7 +682,7 @@ export function availableTalents(
       "skill3up",
       `${cls.skill3.name}・強化`,
       cls.id === "swordsman"
-        ? `御劍劍陣強化：飛劍變多（3→6 把）、劍陣範圍更大、移動與旋轉更快、斬擊 +40%，冷卻 -15%（碰牆第 3 次消散不變，目前 Lv.${build.skill3Lv}）`
+        ? `御劍劍陣強化：飛劍變多（3→6 把）、劍陣範圍更大、移動與旋轉更快、斬擊 +40%，冷卻 -15%（朝怪物密集處丟、碰牆第 4 次消散不變，目前 Lv.${build.skill3Lv}）`
         : `${cls.skill3.name}效果 +40%、冷卻 -15%（目前 Lv.${build.skill3Lv}）`,
       "技能加強",
       "blue",
@@ -700,9 +764,9 @@ export function applyTalent(build: BattleBuild, id: TalentId): BattleBuild {
     case "ultwidth": b.ultWidthLv = Math.min(5, b.ultWidthLv + 1); break;
     case "ultcd": b.ultCdLv = Math.min(5, b.ultCdLv + 1); break;
     case "swordup": b.swordLv = Math.min(3, b.swordLv + 1); break;
-    case "sniper": b.hasSniper = true; break;
-    case "sniperdmg": b.sniperDmgLv = Math.min(5, b.sniperDmgLv + 1); break;
-    case "snipercd": b.sniperCdLv = Math.min(5, b.sniperCdLv + 1); break;
+    case "extra": b.hasExtra = true; break;
+    case "extradmg": b.extraDmgLv = Math.min(5, b.extraDmgLv + 1); break;
+    case "extraup": b.extraUpLv = Math.min(5, b.extraUpLv + 1); break;
     case "skill3": b.hasSkill3 = true; break;
     case "skill3up": b.skill3Lv = Math.min(4, b.skill3Lv + 1); break;
     case "critboom": b.critBoom = true; break;

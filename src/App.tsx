@@ -152,8 +152,6 @@ const sheetImgs: Record<ClassId, HTMLImageElement> = {
   swordsman: new Image(),
   mage: new Image(),
 };
-const arrowImg = new Image();
-const dragonImg = new Image();
 /** Front-facing portraits for the class-select screen, cut from the
  *  user's four-class sheet (text + ground shadow removed, equal height).
  *  Filled in as their chunks arrive; notify React so the home screen
@@ -172,6 +170,7 @@ function notifyArtArrived() {
   portraitListeners.forEach((listener) => listener());
 }
 let gunnerShotUrl = "";
+let gatlingLoopUrl = "";
 let swordsmanSlashUrl = "";
 let petsUrl = "";
 let petsUltUrl = "";
@@ -201,17 +200,41 @@ loadPortrait("archer", import("./assets/portrait-archer"));
 loadPortrait("gunner", import("./assets/portrait-gunner"));
 loadPortrait("swordsman", import("./assets/portrait-swordsman"));
 loadPortrait("mage", import("./assets/portrait-mage"));
-loadAsset(import("./assets/arrow"), (url) => {
-  arrowImg.src = url;
-});
-loadAsset(import("./assets/dragons"), (url) => {
-  dragonImg.src = url;
-});
 loadAsset(import("./assets/gunner-shot"), (url) => {
   gunnerShotUrl = url;
 });
+loadAsset(import("./assets/gatling-loop"), (url) => {
+  gatlingLoopUrl = url;
+});
 loadAsset(import("./assets/swordsman-slash"), (url) => {
   swordsmanSlashUrl = url;
+});
+const arrowImg = new Image();
+loadAsset(import("./assets/arrow"), (url) => {
+  arrowImg.src = url;
+});
+// 獵魔箭： the user's 12-frame sheet (4x3), cut into 216x384 cells in
+// one row, white keyed to alpha. Frames 1-4 arrows appear one by one
+// over the summoning circle, 5-6 they dive into vortex portals
+// （異空間）, 7-9 they reappear beside the locked target and strike
+// together, 10 explosion, 11-12 smoke/embers. demon-arrow.png is the
+// single arrow cropped from frame 1, flown as the converging shots.
+const demonArrowFramesImg = new Image();
+loadAsset(import("./assets/demon-arrow-frames"), (url) => {
+  demonArrowFramesImg.src = url;
+});
+const demonArrowImg = new Image();
+loadAsset(import("./assets/demon-arrow"), (url) => {
+  demonArrowImg.src = url;
+});
+const DEMON_CELL_W = 216;
+const DEMON_CELL_H = 384;
+const DEMON_SUMMON_T = 0.85; // frames 1-4: arrows appear in sequence
+const DEMON_PORTAL_T = 0.5; // frames 5-6: into the vortex
+const DEMON_STRIKE_T = 1.0; // frames 7-12 at the target
+const dragonImg = new Image();
+loadAsset(import("./assets/dragons"), (url) => {
+  dragonImg.src = url;
 });
 // 箭雨 / 萬劍訣 entities cut as single weapons from the user's sheet
 // (one qi arrow, one sword, plus each skill's ground array circle),
@@ -243,10 +266,13 @@ const ULT_PIERCE_FRAME = 5; // Frame 06 貫穿天際 / 劍光貫穿: damage land
 // - grenade-frames.png: 13 frames 156x172, hand pulls pin -> throw ->
 //   arc (4) -> landed -> flash -> explosion -> mushroom -> smoke -> wisp.
 //   Blast damage lands on the flash frame, not at cast/landing.
-// - sniper-frames.png: the user's de-backgrounded sheet, 12 frames
-//   196x340 (top row L->R, then bottom row): idle -> muzzle flash peak
-//   (Frame 04) -> smoke/shell -> settle. Column damage lands on the
-//   peak-flash frame.
+// - gatling-frames.png: the user's 8-frame sheet (4x2), cut into
+//   216x558 cells in sheet order, border flood-fill white keying +
+//   near-white alpha ramp, enclosed hose/leg background gaps keyed,
+//   palette-quantised. Frame 1 idle/smoke, frame 2 spin-up, frames
+//   3-8 firing with muzzle flash (looped while it shoots). The
+//   bullets themselves are programmatic tracers spawned at the
+//   muzzle — the sheet only carries the turret and its flash.
 // - robot-frames.png: 12 frames 148x118, idle -> charge -> machine-gun
 //   fire (Frames 03-07, looped in sync with the shots) -> cooldown
 //   smoke -> idle.
@@ -254,9 +280,9 @@ const grenadeFramesImg = new Image();
 loadAsset(import("./assets/grenade-frames"), (url) => {
   grenadeFramesImg.src = url;
 });
-const sniperFramesImg = new Image();
-loadAsset(import("./assets/sniper-frames"), (url) => {
-  sniperFramesImg.src = url;
+const gatlingFramesImg = new Image();
+loadAsset(import("./assets/gatling-frames"), (url) => {
+  gatlingFramesImg.src = url;
 });
 const robotFramesImg = new Image();
 loadAsset(import("./assets/robot-frames"), (url) => {
@@ -267,10 +293,14 @@ const GRENADE_CELL_H = 172;
 const GRENADE_HAND_T = 0.26; // pull pin + throw before it leaves the hand
 const GRENADE_HIT_T = 0.82; // flash frame: blast damage lands here
 const GRENADE_END_T = 1.5;
-const SNIPER_CELL_W = 196;
-const SNIPER_CELL_H = 340;
-const SNIPER_FRAME_T = 0.075; // 12 frames = 0.9s
-const SNIPER_HIT_FRAME = 3; // Frame 04 peak muzzle flash: damage lands
+const GATLING_CELL_W = 216;
+const GATLING_CELL_H = 558;
+const GATLING_SPINUP_T = 0.35; // frames 1-2 before the first bullet
+const GATLING_FRAME_T = 0.07; // firing frames 3-8 loop, synced to shots
+const GATLING_SHOT_T = 0.08; // one bullet every 0.08s while firing
+const GATLING_BASE_Y = 614; // turret feet, in the bottom lane
+const GATLING_DISP_H = 152;
+const GATLING_MUZZLE_Y = GATLING_BASE_Y - GATLING_DISP_H + 39; // barrel tip
 const ROBOT_CELL_W = 148;
 const ROBOT_CELL_H = 118;
 
@@ -600,10 +630,31 @@ interface Projectile {
   source?: DamageSource;
   /** Pet projectile: own hit radius + draw, never sword-qi splash. */
   petShot?: boolean;
+  /** Skill projectile （格林機關槍 bullets): damage goes through the
+   *  skill multiplier / set bonus and steel takes it in full. */
+  skill?: boolean;
+  /** 格林機關槍 tracer bullet: own draw + hit radius. */
+  gatling?: boolean;
+  /** 獵魔箭 homing arrow: steers straight at its locked segment and
+   *  collides with that segment only — it flies past (ignores) every
+   *  segment in front, steel included. Retargets if the lock dies. */
+  demonArrow?: boolean;
+  targetId?: number;
+  /** 獵魔箭 bonus: fraction of the target's max HP dealt as true
+   *  damage on hit (half that fraction splashes to each neighbour's
+   *  own max HP). Only this bonus splashes — the arrow body itself
+   *  stays single-target. Frozen at cast. */
+  demonPct?: number;
+  /** Index within the simultaneous strike, for staggering floaters. */
+  demonIdx?: number;
+  hitRadius?: number;
   /** Gunner robot bullets: on impact, segments within this radius of
    *  the target take the same damage (small AoE, single-hit damage
    *  unchanged) — the ult was all tickle spread over 12s. */
   splashRadius?: number;
+  /** Flying-robot piercing laser: own draw, passes through every
+   *  segment on its line (steel still stops it). */
+  laser?: boolean;
   pierce: number; bounce: number; hit: Set<number>; dead: boolean;
   dmgMul: number;
   /** Bounces already taken; the next hit decays by BOUNCE_DECAY. */
@@ -643,9 +694,18 @@ interface Fireball { x: number; y: number; state: "warn" | "fall"; at: number; c
  *  carrier only makes the orb fall — nothing is gained or lost until
  *  the hero actually touches it (or it hits the ground and is gone). */
 interface FallingOrb { x: number; y: number; vy: number; value: number }
-/** Gunner sniper in flight: 12-frame rifle animation beside the hero;
- *  the thin column damage lands on the peak muzzle-flash frame. */
-interface SniperAnim { x: number; y: number; start: number; hitDone: boolean }
+/** Gunner 格林機關槍： a turret planted at the densest column,
+ *  spinning up (frames 1-2) then firing programmatic tracer bullets
+ *  straight up a 3-5-segment-wide lane for its whole duration —
+ *  every bullet flies, hits and floats its own number. */
+interface Gatling {
+  x: number;
+  start: number;
+  fireUntil: number;
+  nextShot: number;
+  halfWidth: number;
+  dmgMul: number;
+}
 /** Archer/swordsman ultimate in flight: 8-frame sheet animation rising
  *  vertically from the cast position; column damage is applied once,
  *  when the pierce frame (Frame 06) shows. */
@@ -695,14 +755,26 @@ interface Engine {
   stunUntil: number;
   skill2ReadyAt: number;
   ultReadyAt: number;
-  sniperReadyAt: number;
-  sniperAnim: SniperAnim | null;
+  extraReadyAt: number;
+  gatling: Gatling | null;
+  /** 獵魔箭演出 in progress: arrows are summoned one by one at the
+   *  hero, dive into the vortex, then reappear beside the locked
+   *  target and strike all at once. dmgMul/pct frozen at cast;
+   *  x/y anchor the strike frames on the target. */
+  demonArrow: {
+    phase: "summon" | "portal" | "strike";
+    start: number; shots: number; dmgMul: number; pct: number;
+    targetId: number; x: number; y: number;
+  } | null;
   chainFx: ChainFx[];
   grenades: Grenade[];
   meteors: Meteor[];
   robotsUntil: number;
   robotsStart: number;
   robotFireAt: number;
+  /** Robot volley counter: every 3rd volley each robot also fires a
+   *  piercing laser (2.5x its normal bullet). Reset per cast. */
+  robotShotCount: number;
   speedMul: number;
   demonStage: boolean;
   phaseIdx: number;
@@ -721,9 +793,10 @@ interface Engine {
   skill3ReadyAt: number;
   nextId: number;
   burstUntil: number;
-  /** 御劍劍陣： a formation of flying swords roaming the whole field
-   *  diagonally, bouncing off walls irregularly; it dissipates on the
-   *  third wall contact. Never orbits the hero. */
+  /** 御劍劍陣： a formation of flying swords thrown toward the
+   *  densest cluster, roaming the whole field diagonally and bouncing
+   *  off walls irregularly; it dissipates on the fourth wall contact.
+   *  Never orbits the hero. */
   swordArray: { x: number; y: number; vx: number; vy: number; angle: number; wallHits: number } | null;
   /** Per-(sword, segment) next-hit time, key = swordIndex*1e6 + seg.id:
    *  each sword that touches a segment damages it separately. */
@@ -906,7 +979,7 @@ function createEngine(
     ultAnim: null, starfall: null, heroX: W / 2, heroTargetX: W / 2, time: 0, fireTimer: 0.4,
     fireAnim: 0, kills: 0, total, battleLv: 1, killsIntoLv: 0, pendingLevels: 0,
     runBonus: 0, demonPenalty: 0, stunUntil: 0, skill2ReadyAt: 0, ultReadyAt: 0,
-    sniperReadyAt: 0, sniperAnim: null, chainFx: [], grenades: [], meteors: [], robotsUntil: 0, robotsStart: 0, robotFireAt: 0,
+    extraReadyAt: 0, gatling: null, demonArrow: null, chainFx: [], grenades: [], meteors: [], robotsUntil: 0, robotsStart: 0, robotFireAt: 0, robotShotCount: 0,
     speedMul: 1, demonStage, phaseIdx: -1, phaseName: "", phaseDesc: "",
     phaseKillsStart: 0, banner: "", bannerUntil: 0, combo: 0, comboUntil: 0,
     bestCombo: 0,
@@ -1010,7 +1083,7 @@ function skillLevels(e: Engine): number {
   return (b.hasSkill2 ? 1 : 0) + b.skill2DmgLv + b.skill2AreaLv + b.skill2CdLv
     + (b.hasUlt ? 1 : 0) + b.ultDmgLv + b.ultWidthLv + b.ultCdLv
     + (b.hasSkill3 ? 1 : 0) + b.skill3Lv
-    + (b.hasSniper ? 1 : 0) + b.sniperDmgLv + b.sniperCdLv;
+    + (b.hasExtra ? 1 : 0) + b.extraDmgLv + b.extraUpLv;
 }
 function skillSetMul(e: Engine): number {
   const lv = skillLevels(e);
@@ -1074,10 +1147,15 @@ function basicDamage(e: Engine): number {
 
 // ------------------------------------------------------------------ audio
 let audioCtx: AudioContext | null = null;
+function getAudioCtx(): AudioContext {
+  audioCtx ??= new AudioContext();
+  if (audioCtx.state === "suspended") void audioCtx.resume();
+  return audioCtx;
+}
 function beep(freq: number, dur: number, type: OscillatorType, gain: number, slideTo?: number) {
   try {
-    audioCtx ??= new AudioContext();
-    if (audioCtx.state === "suspended") void audioCtx.resume();
+    getAudioCtx();
+    if (!audioCtx) return;
     const osc = audioCtx.createOscillator();
     const g = audioCtx.createGain();
     osc.type = type;
@@ -1121,6 +1199,87 @@ function playShot(cls: ClassId, muted: boolean) {
     void node.play().catch(() => undefined);
   } catch {
     beep(cls === "gunner" ? 220 : 520, 0.08, "square", 0.04, 90);
+  }
+}
+
+// 格林機關槍連發音效：真實 M134 格林機槍錄音（不是程式合成）。
+// Source: "Minigun Burst Audio" by rob762x51 on Freesound — Garwood
+// M134G demo recorded 4 feet from the gun, CC0 (free, no login; the
+// public HQ preview file was used):
+// https://freesound.org/people/rob762x51/sounds/165042/
+// gatling-loop.wav is a 3.6s sustained-fire slice of that recording,
+// crossfaded into a seamless loop and peak-normalised to -2.5 dBFS;
+// playback gain below keeps the continuous roar under the gunshots.
+let gatlingBuffer: AudioBuffer | null = null;
+let gatlingBufferLoading = false;
+let gatlingNodes: { src: AudioBufferSourceNode; gain: GainNode } | null = null;
+function preloadGatlingAudio() {
+  if (gatlingBuffer || gatlingBufferLoading || !gatlingLoopUrl) return;
+  gatlingBufferLoading = true;
+  try {
+    const ctx = getAudioCtx();
+    fetch(gatlingLoopUrl)
+      .then((r) => r.arrayBuffer())
+      .then((b) => ctx.decodeAudioData(b))
+      .then((buf) => { gatlingBuffer = buf; })
+      .catch(() => { gatlingBufferLoading = false; });
+  } catch {
+    gatlingBufferLoading = false;
+  }
+}
+function stopGatlingAudio(spindown: boolean) {
+  if (!gatlingNodes || !audioCtx) { gatlingNodes = null; return; }
+  const { src, gain } = gatlingNodes;
+  gatlingNodes = null;
+  const t = audioCtx.currentTime;
+  try {
+    gain.gain.cancelScheduledValues(t);
+    gain.gain.setValueAtTime(Math.max(gain.gain.value, 0.0001), t);
+    gain.gain.exponentialRampToValueAtTime(0.0001, t + (spindown ? 0.28 : 0.06));
+    if (spindown) src.playbackRate.exponentialRampToValueAtTime(0.55, t + 0.28);
+    src.stop(t + (spindown ? 0.32 : 0.08));
+  } catch {
+    // Audio is decoration; never break the game for it.
+  }
+}
+/** Keep the recorded minigun roar exactly on the firing window:
+ *  starts with the first bullet (after spin-up), loops seamlessly
+ *  for upgraded durations, spins down when firing ends, and cuts
+ *  out while paused / picking talents / muted / battle over. */
+function syncGatlingAudio(e: Engine | null, blocked: boolean, muted: boolean) {
+  const g = e?.gatling ?? null;
+  if (g && !muted) preloadGatlingAudio();
+  const firing = !!e && !!g && !e.over && !blocked && !muted
+    && e.time >= g.start + GATLING_SPINUP_T && e.time < g.fireUntil;
+  if (!firing) {
+    if (gatlingNodes) {
+      stopGatlingAudio(!!e && !!g && !blocked && !muted && e.time >= g.fireUntil);
+    }
+    return;
+  }
+  const rate = e.speedMul === 2 ? 1.3 : 1;
+  if (gatlingNodes) {
+    if (audioCtx && Math.abs(gatlingNodes.src.playbackRate.value - rate) > 0.01) {
+      gatlingNodes.src.playbackRate.setTargetAtTime(rate, audioCtx.currentTime, 0.05);
+    }
+    return;
+  }
+  if (!gatlingBuffer) return; // still decoding; next frame starts it
+  try {
+    const ctx = getAudioCtx();
+    const src = ctx.createBufferSource();
+    src.buffer = gatlingBuffer;
+    src.loop = true;
+    src.playbackRate.value = rate;
+    const gain = ctx.createGain();
+    const t = ctx.currentTime;
+    gain.gain.setValueAtTime(0.0001, t);
+    gain.gain.exponentialRampToValueAtTime(0.24, t + 0.07);
+    src.connect(gain).connect(ctx.destination);
+    src.start();
+    gatlingNodes = { src, gain };
+  } catch {
+    // Audio is decoration; never break the game for it.
   }
 }
 
@@ -1215,6 +1374,12 @@ function damageSegment(
     /** Floater anchor override (sword-array hits float at the sword
      *  that landed them, so simultaneous per-sword hits stay readable). */
     hitPos?: { x: number; y: number };
+    /** True damage （獵魔箭 % max-HP bonus): the number lands exactly
+     *  as given — no skill multiplier, steel reduction, mark amp or
+     *  crit — so 6% of max HP is really 6%. Priest shield still
+     *  absorbs first. Credited wholly to its source row. */
+    raw?: boolean;
+    floaterColor?: string;
   } = {},
 ) {
   if (!seg.alive) return;
@@ -1224,10 +1389,10 @@ function damageSegment(
     dmg *= 1.75 * skillSetMul(e); // 集結 / burst window stay with the skill
     if (skillLevels(e) >= 6) seg.slowUntil = Math.max(seg.slowUntil, e.time + 0.8);
   }
-  if (seg.kind === "steel" && !opts.skill) dmg *= source === "pet" ? 0.6 : 0.25; // pets bite steel better than basic shots
+  if (seg.kind === "steel" && !opts.skill && !opts.raw) dmg *= source === "pet" ? 0.6 : 0.25; // pets bite steel better than basic shots
   const marked = e.time < seg.markedUntil;
-  if (marked) dmg *= 1.5; // 獵手標記
-  const crit = !opts.skill && Math.random() < e.build.critChance + owlBuff(e).critPct / 100; // +月夜增益 crit window
+  if (marked && !opts.raw) dmg *= 1.5; // 獵手標記
+  const crit = !opts.skill && !opts.raw && Math.random() < e.build.critChance + owlBuff(e).critPct / 100; // +月夜增益 crit window
   if (crit) dmg *= 2;
   const pos = pathPos(seg.s);
   // Damage meter: count effective damage only (shield absorbed + HP
@@ -1238,14 +1403,14 @@ function damageSegment(
   const recordDamage = (effective: number) => {
     if (effective <= 0) return;
     let rest = effective;
-    if (marked && source !== "skill3") {
+    if (marked && !opts.raw && source !== "skill3") {
       e.dmgStats.skill3.damage += effective / 3;
       rest = (effective * 2) / 3;
     }
     // 花精靈／天竺鼠LULU attack aura: the amplified share of every hit
     // is credited to the pet row (its fire-rate share is not, so the
     // row understates it slightly rather than double-counting).
-    if ((e.pet?.id === "flowerFairy" || e.pet?.id === "guineaPig") && source !== "pet") {
+    if (!opts.raw && (e.pet?.id === "flowerFairy" || e.pet?.id === "guineaPig") && source !== "pet") {
       const auraMul = 1 + (petPower(e.pet.id, e.pet.lv).atkPct * petAuraFactor(e)) / 100;
       const share = rest * (1 - 1 / auraMul);
       e.dmgStats.pet.damage += share;
@@ -1276,7 +1441,7 @@ function damageSegment(
     (opts.hitPos?.x ?? pos.x) + (Math.random() * 16 - 8),
     (opts.hitPos?.y ?? pos.y) - 18,
     crit ? `${fmtNum(dmg)}!` : fmtNum(dmg),
-    crit ? "#fde047" : source === "pet" && e.pet ? PETS[e.pet.id].color : seg.kind === "steel" && !opts.skill ? "#cbd5e1" : "#ffffff",
+    opts.floaterColor ?? (crit ? "#fde047" : source === "pet" && e.pet ? PETS[e.pet.id].color : seg.kind === "steel" && !opts.skill ? "#cbd5e1" : "#ffffff"),
     crit,
   );
   // 連攜・技能返還: skill hits refund other cooldowns (capped per window).
@@ -1493,6 +1658,7 @@ function castUlt(e: Engine, muted: boolean): boolean {
     // Idle + charge frames (0.26s) play before the first machine-gun
     // volley, so bullets only leave once the firing frames show.
     e.robotFireAt = e.time + 0.26;
+    e.robotShotCount = 0;
     e.ultReadyAt = e.time + cls.ult.cooldown * Math.pow(0.8, e.build.ultCdLv);
     e.dmgStats.ult.casts += 1;
     addFloater(e, e.heroX, HERO_Y - 140, cls.ult.name, "#fde047", true);
@@ -1569,19 +1735,23 @@ function tryCastSkill3(e: Engine, muted: boolean): boolean {
     return true;
   }
   if (e.cls === "swordsman") {
-    // 御劍劍陣: the swords form an array and fly off into the field on
-    // a random diagonal, bouncing irregularly off the walls and
-    // dissipating on the third wall contact — it never circles the
-    // hero (that was useless until the snake reached the bottom).
-    // Enhancements add swords (3->6), array size, speed and damage;
-    // the three-wall limit never changes.
+    // 御劍劍陣: the swords form an array and are thrown toward the
+    // densest cluster of monsters (not a random diagonal), bouncing
+    // irregularly off the walls and dissipating on the fourth wall
+    // contact — it never circles the hero (that was useless until
+    // the snake reached the bottom). Enhancements add swords (3->6),
+    // array size, speed and damage; the wall limit never changes.
     e.dmgStats.skill3.casts += 1;
     const { radius, speed } = swordArrayParams(e);
-    const dir = Math.random() < 0.5 ? -1 : 1;
-    const ang = -Math.PI / 2 + dir * (0.55 + Math.random() * 0.5);
+    const startX = Math.min(W - radius - 8, Math.max(radius + 8, e.heroX));
+    const startY = HERO_Y - 130;
+    const aim = densestPoint(e);
+    const ang = aim
+      ? Math.atan2(aim.y - startY, aim.x - startX) + (Math.random() - 0.5) * 0.16
+      : -Math.PI / 2 + (Math.random() < 0.5 ? -1 : 1) * (0.55 + Math.random() * 0.5);
     e.swordArray = {
-      x: Math.min(W - radius - 8, Math.max(radius + 8, e.heroX)),
-      y: HERO_Y - 130,
+      x: startX,
+      y: startY,
       vx: Math.cos(ang) * speed,
       vy: Math.sin(ang) * speed,
       angle: 0,
@@ -1633,9 +1803,13 @@ function tryCastSkill3(e: Engine, muted: boolean): boolean {
   return true;
 }
 
+/** 御劍劍陣 wall contacts before it dissipates (bounces off the
+ *  first three, gone on the fourth — one more bounce than before). */
+const SWORD_ARRAY_WALL_MAX = 4;
 /** 御劍劍陣 parameters by enhancement level: 3->6 swords, a wider
  *  formation, faster travel and spin. The wall-contact limit is
- *  always three, whatever the level. Shared by cast, step and draw. */
+ *  always SWORD_ARRAY_WALL_MAX, whatever the level. Shared by cast,
+ *  step and draw. */
 function swordArrayParams(e: Engine): { count: number; radius: number; spin: number; speed: number } {
   const lv = e.build.skill3Lv;
   return {
@@ -1645,6 +1819,28 @@ function swordArrayParams(e: Engine): { count: number; radius: number; spin: num
     speed: 275 + lv * 28,
   };
 }
+
+/** 獵魔箭 lock-on: demons first (the toughest demon on the field),
+ *  otherwise the highest-HP segment overall. Effective HP counts the
+ *  priest shield; ties go to the segment furthest along the path. */
+function pickDemonArrowTarget(e: Engine): Segment | null {
+  let bestDemon: Segment | null = null;
+  let bestAny: Segment | null = null;
+  for (const seg of e.segments) {
+    if (!seg.alive || seg.s <= 0 || seg.s >= PATH_LEN) continue;
+    const eff = seg.hp + seg.shield;
+    if (!bestAny || eff > bestAny.hp + bestAny.shield
+      || (eff === bestAny.hp + bestAny.shield && seg.s > bestAny.s)) {
+      bestAny = seg;
+    }
+    if (seg.kind === "demon" && (!bestDemon || eff > bestDemon.hp + bestDemon.shield
+      || (eff === bestDemon.hp + bestDemon.shield && seg.s > bestDemon.s))) {
+      bestDemon = seg;
+    }
+  }
+  return bestDemon ?? bestAny;
+}
+const DEMON_ARROW_SPEED = 740;
 
 function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
   if (e.over) return;
@@ -1954,9 +2150,35 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
   const atk = currentAttack(e);
   for (const p of e.projectiles) {
     if (p.dead) continue;
+    if (p.demonArrow) {
+      // Homing: steer toward the locked segment (re-lock with the
+      // same demon-first rule if it died mid-flight); no target left
+      // on the field means the arrow fizzles instead of wandering.
+      let lock = e.segments.find(
+        (seg) => seg.id === p.targetId && seg.alive && seg.s > 0 && seg.s < PATH_LEN,
+      ) ?? null;
+      if (!lock) {
+        lock = pickDemonArrowTarget(e);
+        if (!lock) { p.dead = true; continue; }
+        p.targetId = lock.id;
+      }
+      const lp = pathPos(lock.s);
+      const desired = Math.atan2(lp.y - p.y, lp.x - p.x);
+      const current = Math.atan2(p.vy, p.vx);
+      let turn = desired - current;
+      while (turn > Math.PI) turn -= Math.PI * 2;
+      while (turn < -Math.PI) turn += Math.PI * 2;
+      const maxTurn = 10 * dt;
+      const ang = current + Math.max(-maxTurn, Math.min(maxTurn, turn));
+      p.vx = Math.cos(ang) * DEMON_ARROW_SPEED;
+      p.vy = Math.sin(ang) * DEMON_ARROW_SPEED;
+    }
     p.x += p.vx * dt;
     p.y += p.vy * dt;
-    if (p.x < -30 || p.x > W + 30 || p.y < -40 || p.y > H + 20) {
+    // Homing arrows get a wider leash: their arc can swing past the
+    // usual bounds while turning onto the lock.
+    const m = p.demonArrow ? 90 : 30;
+    if (p.x < -m || p.x > W + m || p.y < -m - 10 || p.y > H + 20) {
       p.dead = true;
       continue;
     }
@@ -1964,9 +2186,12 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
     let bestDist = Infinity;
     for (const seg of e.segments) {
       if (!seg.alive || seg.s <= -SEG_R || seg.s >= PATH_LEN || p.hit.has(seg.id)) continue;
+      // 獵魔箭 ignores front-row blocking: only its locked segment
+      // can be hit, everything in between is flown straight past.
+      if (p.demonArrow && seg.id !== p.targetId) continue;
       const pos = pathPos(seg.s);
       const d = Math.hypot(pos.x - p.x, pos.y - p.y);
-      if (d < SEG_R + (p.petShot ? 9 : basicRadius(e)) && d < bestDist) {
+      if (d < SEG_R + (p.hitRadius ?? (p.petShot ? 9 : basicRadius(e))) && d < bestDist) {
         bestDist = d;
         target = seg;
       }
@@ -1978,10 +2203,50 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
     // screen with numbers and clears small segments, but never melts
     // a thick segment the way full-damage homing did.
     const decay = p.bounced === 0 ? 1 : (BOUNCE_DECAY[p.bounced - 1] ?? 0.35);
-    const hitDmg = basicDamage(e) * p.dmgMul * decay;
+    // 獵魔箭 deals +50% to the demon it was made to hunt.
+    const hitDmg = basicDamage(e) * p.dmgMul * decay
+      * (p.demonArrow && target.kind === "demon" ? 1.5 : 1);
     // Multi / pierce / bounce / sword-qi splash: all basic attack.
-    // Robot bullets carry source "ult" so they land on the ult row.
-    damageSegment(e, target, hitDmg, { source: p.source ?? "basic" });
+    // Robot bullets carry source "ult" so they land on the ult row;
+    // gatling bullets are skill damage on the extra-skill row.
+    if (p.gatling) burst(e, p.x, p.y, "#fbbf24", 4);
+    if (p.demonArrow) {
+      burst(e, p.x, p.y, target.kind === "demon" ? "#ef4444" : "#fbbf24", 8);
+      // % max-HP bonus lands first (so the splash always happens
+      // even when the arrow body would finish the target), as its
+      // own orange floater above the body's white number. Only this
+      // bonus splashes: each immediate neighbour loses half the
+      // fraction of its OWN max HP (3% per arrow, 18% over the full
+      // 6-arrow strike; the target takes 6% per arrow, 36% total,
+      // plus every arrow's full body damage). The arrow body below
+      // stays strictly single-target.
+      const pct = p.demonPct ?? 0.06;
+      const idx = p.demonIdx ?? 0;
+      const tp = pathPos(target.s);
+      // All arrows land together: stagger each arrow's pair of
+      // floaters by its index so the six body numbers and six %
+      // numbers stay readable instead of stacking into one blob.
+      damageSegment(e, target, target.maxHp * pct, {
+        raw: true, source: "extra", floaterColor: "#fb923c",
+        hitPos: { x: tp.x + (idx - 2.5) * 16, y: tp.y - 34 - idx * 12 },
+      });
+      for (const other of [...e.segments]) {
+        if (other === target || !other.alive || other.dragon !== target.dragon) continue;
+        if (Math.abs(other.index - target.index) !== 1) continue;
+        const op = pathPos(other.s);
+        burst(e, op.x, op.y, "#fb923c", 5);
+        damageSegment(e, other, other.maxHp * pct * 0.5, {
+          raw: true, noChain: true, source: "extra", floaterColor: "#fdba74",
+          hitPos: { x: op.x, y: op.y - 30 - idx * 11 },
+        });
+      }
+      damageSegment(e, target, hitDmg, {
+        skill: p.skill, source: p.source ?? "basic",
+        hitPos: { x: tp.x + (idx - 2.5) * 16, y: tp.y + 8 - idx * 12 },
+      });
+    } else {
+      damageSegment(e, target, hitDmg, { skill: p.skill, source: p.source ?? "basic" });
+    }
     if (p.splashRadius) {
       // Robot bullet splash: neighbours within the small radius take
       // the same damage as the direct hit (no chain reactions).
@@ -2036,9 +2301,13 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
       burst(e, tp.x, tp.y, "#f87171", 6);
     }
     if (wasSteel) {
+      // Steel stops every projectile outright (gatling bullets too,
+      // though they deal full skill damage to it first).
       p.dead = true;
-      const pos = pathPos(target.s);
-      addFloater(e, pos.x, pos.y - 34, "鋼鐵・減傷", "#cbd5e1");
+      if (!p.skill) {
+        const pos = pathPos(target.s);
+        addFloater(e, pos.x, pos.y - 34, "鋼鐵・減傷", "#cbd5e1");
+      }
       continue;
     }
     // Bounce and pierce share one extra-hit budget per projectile
@@ -2077,14 +2346,97 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
   }
   e.projectiles = e.projectiles.filter((p) => !p.dead);
 
+  // --- archer 獵魔箭 (auto-cast extra skill), user's 12-frame
+  //演出: 6 arrows are summoned one by one over the circle at the
+  // hero (frames 1-4), dive together into the vortex portals
+  // (frames 5-6, 異空間), then reappear beside the locked target —
+  // demons first, otherwise the highest-HP segment — and strike it
+  // all at once (frames 7-12). The converging arrows ignore front-row
+  // blocking and only hit their lock. Each arrow also deals true
+  // damage of 6% of the target's max HP (6 arrows = 36% total) and
+  // each neighbour loses 3% of its own max HP per arrow (18% total);
+  // only that bonus splashes. Enhancements: damage x1.5/layer and
+  // +1.5% bonus/layer; +1 arrow and cooldown -8% per up layer.
+  if (e.cls === "archer" && e.build.hasExtra && e.time >= e.extraReadyAt && !e.demonArrow) {
+    const first = pickDemonArrowTarget(e);
+    if (first) {
+      const fp = pathPos(first.s);
+      e.demonArrow = {
+        phase: "summon",
+        start: e.time,
+        shots: 6 + e.build.extraUpLv,
+        dmgMul: 1.8 * Math.pow(1.5, e.build.extraDmgLv),
+        pct: 0.06 + 0.015 * e.build.extraDmgLv,
+        targetId: first.id,
+        x: fp.x, y: fp.y,
+      };
+      e.extraReadyAt = e.time + (cls.extraSkill?.cooldown ?? 16) * Math.pow(0.92, e.build.extraUpLv);
+      e.dmgStats.extra.casts += 1;
+      addFloater(e, fp.x, fp.y - 56, first.kind === "demon" ? "獵魔箭・鎖定惡魔！" : "獵魔箭・鎖定！", "#f87171", true);
+      if (!muted) beep(1318, 0.16, "triangle", 0.06, 1975);
+    }
+  }
+  if (e.demonArrow) {
+    const v = e.demonArrow;
+    const t = e.time - v.start;
+    if (v.phase === "summon" && t >= DEMON_SUMMON_T) {
+      v.phase = "portal";
+      v.start = e.time;
+      if (!muted) beep(880, 0.3, "sine", 0.06, 220);
+    } else if (v.phase === "portal" && t >= DEMON_PORTAL_T) {
+      // Re-lock at strike time: the original target may have died
+      // while the arrows were in the vortex.
+      const lock = pickDemonArrowTarget(e);
+      if (!lock) {
+        e.demonArrow = null;
+      } else {
+        v.phase = "strike";
+        v.start = e.time;
+        v.targetId = lock.id;
+        const lp = pathPos(lock.s);
+        v.x = lp.x; v.y = lp.y;
+        // All arrows reappear around the target and converge at the
+        // same moment — same radius, same speed, simultaneous hit.
+        for (let i = 0; i < v.shots; i += 1) {
+          const spread = v.shots > 1 ? i / (v.shots - 1) : 0.5;
+          const ang = Math.PI * (1.08 + spread * 0.84); // fan over the top
+          const sx = lp.x + Math.cos(ang) * 108;
+          const sy = lp.y + Math.sin(ang) * 108;
+          const dir = Math.atan2(lp.y - sy, lp.x - sx);
+          e.projectiles.push({
+            x: sx, y: sy,
+            vx: Math.cos(dir) * DEMON_ARROW_SPEED,
+            vy: Math.sin(dir) * DEMON_ARROW_SPEED,
+            pierce: 0, bounce: 0, hit: new Set(), dead: false, bounced: 0,
+            extraLeft: 0,
+            source: "extra",
+            skill: true,
+            demonArrow: true,
+            targetId: lock.id,
+            demonPct: v.pct,
+            demonIdx: i,
+            hitRadius: 12,
+            dmgMul: v.dmgMul,
+          });
+          burst(e, sx, sy, "#c4b5fd", 5);
+        }
+        e.shake = Math.max(e.shake, 0.12);
+        if (!muted) beep(1760, 0.12, "triangle", 0.06, 880);
+      }
+    } else if (v.phase === "strike") {
+      const lock = e.segments.find((seg) => seg.id === v.targetId && seg.alive);
+      if (lock) { const lp = pathPos(lock.s); v.x = lp.x; v.y = lp.y; }
+      if (t >= DEMON_STRIKE_T) e.demonArrow = null;
+    }
+  }
+
   // --- mage chain lightning (auto-cast extra skill): strikes the
   // front segment then jumps to the nearest unhit segment within
-  // 175px, up to 6 segments, damage decaying 12% per jump. Buffed
-  // 2.6->3.4: its cast total was a fifth of the gunner sniper's.
-  if (e.cls === "mage" && e.build.hasSniper && e.time >= e.sniperReadyAt) {
+  // 175px, up to 6 segments, damage decaying 12% per jump.
+  if (e.cls === "mage" && e.build.hasExtra && e.time >= e.extraReadyAt) {
     const front = e.segments.find((seg) => seg.alive && seg.s > 0 && seg.s < PATH_LEN);
     if (front) {
-      e.sniperReadyAt = e.time + (cls.extraSkill?.cooldown ?? 7) * Math.pow(0.8, e.build.sniperCdLv);
+      e.extraReadyAt = e.time + (cls.extraSkill?.cooldown ?? 7) * Math.pow(0.8, e.build.extraUpLv);
       e.dmgStats.extra.casts += 1;
       const pts: Array<{ x: number; y: number }> = [{ x: e.heroX, y: HERO_Y - 84 }];
       const hitIds = new Set<number>();
@@ -2096,7 +2448,7 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
         burst(e, pos.x, pos.y, "#c4b5fd", 5);
         damageSegment(
           e, cur,
-          atk * 3.4 * Math.pow(1.5, e.build.sniperDmgLv) * Math.pow(0.88, jump),
+          atk * 3.4 * Math.pow(1.5, e.build.extraDmgLv) * Math.pow(0.88, jump),
           { skill: true, source: "extra" },
         );
         let next: Segment | null = null;
@@ -2116,41 +2468,105 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
     }
   }
 
-  // --- gunner sniper rifle (auto-cast, thin straight line, high
-  // damage): the 12-frame rifle animation plays beside the hero and
-  // the column damage lands on the peak muzzle-flash frame (Frame 04),
-  // not at trigger time. Target column locks when the shot starts.
-  if (e.build.hasSniper && e.time >= e.sniperReadyAt && !e.sniperAnim) {
-    const aliveSegs = e.segments.filter((seg) => seg.alive && seg.s > 0 && seg.s < PATH_LEN);
-    const front = aliveSegs[0];
-    if (front) {
-      const pt = pathPos(front.s);
-      e.sniperAnim = { x: pt.x, y: pt.y, start: e.time, hitDone: false };
-      e.sniperReadyAt = e.time + (cls.extraSkill?.cooldown ?? 7) * Math.pow(0.8, e.build.sniperCdLv);
-      e.dmgStats.extra.casts += 1;
-    }
-  }
-  if (e.sniperAnim) {
-    const anim = e.sniperAnim;
-    if (!anim.hitDone && e.time >= anim.start + SNIPER_HIT_FRAME * SNIPER_FRAME_T) {
-      anim.hitDone = true;
-      const dmg = atk * 7 * Math.pow(1.7, e.build.sniperDmgLv);
-      addFloater(e, anim.x, anim.y - 52, "狙擊槍", "#fbbf24", true);
-      if (!muted) beep(180, 0.2, "square", 0.09, 60);
-      for (const seg of e.segments) {
-        if (!seg.alive || seg.s <= 0) continue;
-        const pos = pathPos(seg.s);
-        if (Math.abs(pos.x - anim.x) <= 15 && pos.y < HERO_Y) {
-          damageSegment(e, seg, dmg, { skill: true, source: "extra" });
+  // --- gunner 格林機關槍 (auto-cast extra skill): plants a turret
+  // at the densest straight column and, after a short spin-up,
+  // fires programmatic tracer bullets up a lane about 3-5 segments
+  // wide for several seconds. Every bullet flies on its own, can
+  // pierce one extra segment, and floats its own damage number —
+  // no instant column hit. Enhancements: damage x1.5/layer;
+  // duration +0.6s, width +22px and cooldown -8% per up layer.
+  if (e.cls === "gunner" && e.build.hasExtra && e.time >= e.extraReadyAt && !e.gatling) {
+    const halfWidth = 58 + e.build.extraUpLv * 11;
+    const onField = e.segments.filter((seg) => seg.alive && seg.s > 0 && seg.s < PATH_LEN);
+    let bestX: number | null = null;
+    let bestScore = -1;
+    let bestCount = 0;
+    for (const seg of onField) {
+      const cx = Math.max(76, Math.min(W - 76, pathPos(seg.s).x));
+      let count = 0;
+      let frontness = 0;
+      for (const other of onField) {
+        const pos = pathPos(other.s);
+        if (Math.abs(pos.x - cx) <= halfWidth + SEG_R && pos.y < HERO_Y) {
+          count += 1;
+          frontness += other.s / PATH_LEN;
         }
       }
+      const score = count + frontness * 0.35;
+      if (score > bestScore) {
+        bestScore = score;
+        bestX = cx;
+        bestCount = count;
+      }
     }
-    if (e.time >= anim.start + 12 * SNIPER_FRAME_T) e.sniperAnim = null;
+    // Hold fire until the lane is worth it (or almost nothing is
+    // left), instead of burning the cooldown on a lone segment.
+    if (bestX !== null && (bestCount >= 3 || onField.length <= 6)) {
+      const duration = 3.6 + e.build.extraUpLv * 0.6;
+      e.gatling = {
+        x: bestX,
+        start: e.time,
+        fireUntil: e.time + GATLING_SPINUP_T + duration,
+        nextShot: e.time + GATLING_SPINUP_T,
+        halfWidth,
+        dmgMul: 0.7 * Math.pow(1.5, e.build.extraDmgLv),
+      };
+      e.extraReadyAt = e.time + (cls.extraSkill?.cooldown ?? 12) * Math.pow(0.92, e.build.extraUpLv);
+      e.dmgStats.extra.casts += 1;
+      addFloater(e, bestX, GATLING_MUZZLE_Y - 64, "格林機關槍", "#fbbf24", true);
+      burst(e, bestX, GATLING_BASE_Y - 6, "#d6c9a8", 14);
+      if (!muted) preloadGatlingAudio(); // real M134 recording starts with the first bullet
+    }
+  }
+  if (e.gatling) {
+    const g = e.gatling;
+    while (e.time >= g.nextShot && g.nextShot <= g.fireUntil) {
+      g.nextShot += GATLING_SHOT_T;
+      // Fan from the muzzle so the barrage reaches its full
+      // 3-5-segment width by the dragon rows, straight up the lane.
+      const spread = Math.atan2(g.halfWidth, 400);
+      const angle = -Math.PI / 2 + (Math.random() * 2 - 1) * spread;
+      e.projectiles.push({
+        x: g.x + (Math.random() * 10 - 5),
+        y: GATLING_MUZZLE_Y - 6,
+        vx: Math.cos(angle) * 840,
+        vy: Math.sin(angle) * 840,
+        pierce: 1, bounce: 0, hit: new Set(), dead: false, bounced: 0,
+        extraLeft: 1,
+        source: "extra",
+        skill: true,
+        gatling: true,
+        hitRadius: 7,
+        dmgMul: g.dmgMul,
+      });
+      // Shell casing kicked out sideways + a lick of muzzle sparks.
+      const side = Math.random() < 0.5 ? -1 : 1;
+      e.particles.push({
+        x: g.x + side * 14, y: GATLING_BASE_Y - 74,
+        vx: side * (55 + Math.random() * 70), vy: -30 - Math.random() * 50,
+        until: e.time + 0.55, color: "#e7b958", r: 2.2,
+      });
+      burst(e, g.x, GATLING_MUZZLE_Y - 10, "#fbbf24", 2);
+      e.shake = Math.max(e.shake, 0.05);
+      // The recorded roar (syncGatlingAudio) covers the barrage;
+      // keep the basic pistol shot throttled underneath it.
+      if (!muted && e.time - e.lastShotSound > 0.1) {
+        e.lastShotSound = e.time;
+      }
+    }
+    // Cooldown smoke frames play out, then the turret is gone.
+    if (e.time >= g.fireUntil + 0.45) e.gatling = null;
   }
 
-  // --- flying robots (gunner ult): two drones machine-gunning
+  // --- flying robots (gunner ult): two drones machine-gunning.
+  // Every 3rd volley each robot ALSO fires a piercing laser at its
+  // target: 2.5x the normal bullet's damage, passing through every
+  // segment on the line (steel still stops it), counted on the ult
+  // row of the damage table like the bullets.
   if (e.time < e.robotsUntil - 0.52 && e.time >= e.robotFireAt) {
     e.robotFireAt = e.time + 0.16;
+    e.robotShotCount += 1;
+    const laserVolley = e.robotShotCount % 3 === 0;
     for (const dir of [-1, 1]) {
       const rx = e.heroX + dir * 54;
       const ry = HERO_Y - 96 + Math.sin(e.time * 6 + dir) * 5;
@@ -2174,8 +2590,24 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
           splashRadius: 38,
           dmgMul: 0.42 * Math.pow(1.7, e.build.ultDmgLv), // robot bullets scaled with HP raise
         });
+        if (laserVolley) {
+          e.projectiles.push({
+            x: rx + dir * 34, y: ry + 4,
+            vx: Math.cos(ang) * 1150, vy: Math.sin(ang) * 1150,
+            pierce: 99, bounce: 0, hit: new Set(), dead: false, bounced: 0,
+            extraLeft: 99,
+            source: "ult",
+            laser: true,
+            hitRadius: 9,
+            // 2.5x the normal robot bullet, scaling with the same
+            // ult damage layers.
+            dmgMul: 0.42 * 2.5 * Math.pow(1.7, e.build.ultDmgLv),
+          });
+          burst(e, rx + dir * 34, ry + 4, "#22d3ee", 6);
+        }
       }
     }
+    if (laserVolley && !muted) beep(1568, 0.14, "sawtooth", 0.04, 2093);
     if (!muted && e.time - e.lastShotSound > 0.2) {
       e.lastShotSound = e.time;
       beep(240, 0.05, "square", 0.03, 120);
@@ -2234,7 +2666,7 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
   e.meteors = e.meteors.filter((m) => e.time < m.start + METEOR_END_T);
 
   // Skill 2 / skill 3 / ult are manual buttons now (timing matters);
-  // only the gunner sniper stays automatic.
+  // only the extra skills （獵魔箭 / 格林機關槍 / 閃電鏈） stay automatic.
   const skillMul = Math.pow(1.65, e.build.skill2DmgLv);
   for (const zone of e.zones) {
     if (e.time < zone.until && e.time >= zone.tickAt) {
@@ -2289,7 +2721,7 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
 
   // --- 御劍劍陣: the formation roams the field diagonally, slashing
   // dragon segments its swords touch, bouncing irregularly off the
-  // walls and dissipating on the third wall contact. Movement is
+  // walls and dissipating on the fourth wall contact. Movement is
   // sub-stepped so a fast array can neither tunnel through a wall
   // nor skip over a segment between frames.
   if (e.swordArray) {
@@ -2316,7 +2748,7 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
       else if (arr.y > maxY) { arr.y = maxY; arr.vy = -Math.abs(arr.vy); hitBottom = true; }
       if (hitLeft || hitRight || hitTop || hitBottom) {
         arr.wallHits += (hitLeft || hitRight ? 1 : 0) + (hitTop || hitBottom ? 1 : 0);
-        if (arr.wallHits >= 3) {
+        if (arr.wallHits >= SWORD_ARRAY_WALL_MAX) {
           burst(e, arr.x, arr.y, "#7dd3fc", 30);
           burst(e, arr.x, arr.y, "#e0f2fe", 16);
           addFloater(e, arr.x, arr.y - radius - 14, "劍陣消散", "#7dd3fc", true);
@@ -2345,7 +2777,7 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
         arr.vx = (arr.vx / mag) * speed;
         arr.vy = (arr.vy / mag) * speed;
         burst(e, arr.x, arr.y, "#7dd3fc", 12);
-        addFloater(e, arr.x, arr.y - radius - 14, `劍陣反彈 ${arr.wallHits}/3`, "#7dd3fc");
+        addFloater(e, arr.x, arr.y - radius - 14, `劍陣反彈 ${arr.wallHits}/${SWORD_ARRAY_WALL_MAX}`, "#7dd3fc");
         if (!muted) beep(1320, 0.12, "triangle", 0.05, 1760);
       }
       // Every sword slashes on its own: the hit cooldown is per
@@ -3003,31 +3435,36 @@ function drawGame(ctx: CanvasRenderingContext2D, e: Engine) {
     ctx.restore();
   }
 
-  // sniper shot: thin column beam + tracer from the rifle muzzle,
-  // visible only while the muzzle-flash frames (03-06) are on screen;
-  // the damage itself lands on the peak-flash frame in stepEngine.
-  if (e.sniperAnim) {
-    const anim = e.sniperAnim;
-    const frame = Math.floor((e.time - anim.start) / SNIPER_FRAME_T);
-    if (frame >= 2 && frame <= 5) {
-      const fade = frame === 2 ? 0.55 : frame === 5 ? 0.3 : 1;
-      ctx.save();
-      ctx.globalAlpha = 0.9 * fade;
-      ctx.fillStyle = "#fbbf24";
-      ctx.fillRect(anim.x - 2, 0, 4, HERO_Y - 40);
-      ctx.globalAlpha = 0.35 * fade;
-      ctx.fillRect(anim.x - 8, 0, 16, HERO_Y - 40);
-      // tracer from muzzle (rifle drawn beside the hero below)
-      const mx = Math.min(W - 42, e.heroX + 42);
-      ctx.globalAlpha = 0.75 * fade;
-      ctx.strokeStyle = "#fde68a";
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.moveTo(mx, HERO_Y - 109);
-      ctx.lineTo(anim.x, anim.y);
-      ctx.stroke();
-      ctx.restore();
-    }
+  // 格林機關槍 barrage lane under the dragons: a faint trapezoid
+  // from the muzzle widening to the full 3-5-segment width, so the
+  // covered straight line reads at a glance while bullets fly.
+  if (e.gatling) {
+    const g = e.gatling;
+    const firing = e.time >= g.start + GATLING_SPINUP_T && e.time <= g.fireUntil;
+    ctx.save();
+    const lane = ctx.createLinearGradient(g.x - g.halfWidth, 0, g.x + g.halfWidth, 0);
+    lane.addColorStop(0, "rgba(251,191,36,0)");
+    lane.addColorStop(0.5, firing ? "rgba(251,191,36,0.13)" : "rgba(251,191,36,0.07)");
+    lane.addColorStop(1, "rgba(251,191,36,0)");
+    ctx.fillStyle = lane;
+    ctx.beginPath();
+    ctx.moveTo(g.x - 9, GATLING_MUZZLE_Y);
+    ctx.lineTo(g.x - g.halfWidth, 0);
+    ctx.lineTo(g.x + g.halfWidth, 0);
+    ctx.lineTo(g.x + 9, GATLING_MUZZLE_Y);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = "rgba(251,191,36,0.35)";
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([6, 8]);
+    ctx.beginPath();
+    ctx.moveTo(g.x - 9, GATLING_MUZZLE_Y);
+    ctx.lineTo(g.x - g.halfWidth, 0);
+    ctx.moveTo(g.x + 9, GATLING_MUZZLE_Y);
+    ctx.lineTo(g.x + g.halfWidth, 0);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.restore();
   }
 
   // Grenades, frame-by-frame from the user's sheet: hand pulls the
@@ -3358,6 +3795,39 @@ function drawGame(ctx: CanvasRenderingContext2D, e: Engine) {
       ctx.fillText("💫", pos.x, pos.y - 27);
     }
   }
+  // 獵魔箭 lock-on reticle: a rotating crimson diamond over the
+  // segment the volley has locked (and any in-flight arrow's lock),
+  // so the player sees exactly who is about to be struck past the
+  // front row.
+  {
+    const lockedIds = new Set<number>();
+    for (const p of e.projectiles) {
+      if (p.demonArrow && !p.dead && p.targetId !== undefined) lockedIds.add(p.targetId);
+    }
+    if (e.demonArrow) lockedIds.add(e.demonArrow.targetId);
+    for (const seg of alive) {
+      if (!lockedIds.has(seg.id) || seg.s < 0 || seg.s > PATH_LEN) continue;
+      const pos = pathPos(seg.s);
+      const r = 25 + Math.sin(e.time * 10) * 2.5;
+      ctx.save();
+      ctx.translate(pos.x, pos.y);
+      ctx.rotate(e.time * 2.4);
+      ctx.strokeStyle = "#ef4444";
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.moveTo(0, -r);
+      ctx.lineTo(r, 0);
+      ctx.lineTo(0, r);
+      ctx.lineTo(-r, 0);
+      ctx.closePath();
+      ctx.stroke();
+      ctx.fillStyle = "#fca5a5";
+      ctx.beginPath();
+      ctx.arc(0, -r, 2.6, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+  }
   // +- orbs mounted on their carrier segment's body
   for (const seg of alive) {
     if (seg.bonus === 0 || seg.s < 0 || seg.s > PATH_LEN) continue;
@@ -3510,7 +3980,68 @@ function drawGame(ctx: CanvasRenderingContext2D, e: Engine) {
     ctx.save();
     ctx.translate(p.x, p.y);
     ctx.rotate(ang + Math.PI / 2);
-    if (p.petShot) {
+    if (p.demonArrow) {
+      // 獵魔箭 converging shot: the single arrow cropped from the
+      // user's sheet, with a violet portal glow trail.
+      const g = ctx.createRadialGradient(0, 0, 2, 0, 0, 17);
+      g.addColorStop(0, "rgba(237,233,254,0.95)");
+      g.addColorStop(0.4, "rgba(167,139,250,0.55)");
+      g.addColorStop(1, "rgba(124,58,237,0)");
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.arc(0, 0, 17, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = "rgba(167,139,250,0.45)";
+      ctx.beginPath();
+      ctx.moveTo(-4, 8);
+      ctx.lineTo(4, 8);
+      ctx.lineTo(0, 36);
+      ctx.closePath();
+      ctx.fill();
+      if (demonArrowImg.complete && demonArrowImg.naturalWidth > 0) {
+        ctx.drawImage(demonArrowImg, -11, -36, 22, 52);
+      } else if (arrowImg.complete && arrowImg.naturalWidth > 0) {
+        ctx.drawImage(arrowImg, -8, -30, 16, 60);
+      }
+    } else if (p.laser) {
+      // Flying-robot piercing laser: cyan beam with a white core and
+      // a long fading tail, visibly distinct from the amber bullets.
+      const g = ctx.createRadialGradient(0, 0, 1, 0, 0, 11);
+      g.addColorStop(0, "#ffffff");
+      g.addColorStop(0.4, "#a5f3fc");
+      g.addColorStop(1, "rgba(34,211,238,0)");
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.arc(0, 0, 11, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = "#ecfeff";
+      ctx.beginPath();
+      ctx.ellipse(0, -4, 2.4, 14, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = "rgba(34,211,238,0.65)";
+      ctx.fillRect(-2, 6, 4, 34);
+      ctx.fillStyle = "rgba(34,211,238,0.3)";
+      ctx.fillRect(-3.4, 6, 6.8, 52);
+    } else if (p.gatling) {
+      // 格林機關槍 tracer: white-hot core, amber body, long fading
+      // tail — a stream of these is the barrage.
+      const g = ctx.createRadialGradient(0, 0, 1, 0, 0, 10);
+      g.addColorStop(0, "#ffffff");
+      g.addColorStop(0.4, "#fde68a");
+      g.addColorStop(1, "rgba(249,115,22,0)");
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.arc(0, 0, 10, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = "#fff7ed";
+      ctx.beginPath();
+      ctx.ellipse(0, -2, 2.6, 9, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = "rgba(245,158,11,0.55)";
+      ctx.fillRect(-1.8, 5, 3.6, 22);
+      ctx.fillStyle = "rgba(249,115,22,0.28)";
+      ctx.fillRect(-1.1, 24, 2.2, 18);
+    } else if (p.petShot) {
       // 小機器人 bullet: small sky-blue orb with a trail.
       const g = ctx.createRadialGradient(0, 0, 1, 0, 0, 9);
       g.addColorStop(0, "#ffffff");
@@ -3683,6 +4214,95 @@ function drawGame(ctx: CanvasRenderingContext2D, e: Engine) {
       frame * ULT_CELL_W, (anim.cls === "swordsman" ? 1 : 0) * ULT_CELL_H, ULT_CELL_W, ULT_CELL_H,
       anim.x - dispW / 2, cy - dispH / 2, dispW, dispH,
     );
+    ctx.restore();
+  }
+
+  // 獵魔箭演出 frames (user's 12-frame sheet): summon frames 1-4 and
+  // vortex frames 5-6 play over the circle at the hero's feet;
+  // strike frames 7-12 play on the locked target as the arrows
+  // converge. The cell's circle sits near its bottom, so anchor by
+  // the circle, not the cell centre.
+  if (e.demonArrow && demonArrowFramesImg.complete && demonArrowFramesImg.naturalWidth > 0) {
+    const v = e.demonArrow;
+    const t = e.time - v.start;
+    let frame: number;
+    let cx: number;
+    let circleY: number;
+    let dw: number;
+    if (v.phase === "summon") {
+      frame = Math.min(3, Math.floor((t / DEMON_SUMMON_T) * 4));
+      cx = e.heroX; circleY = HERO_Y + 14; dw = 168;
+    } else if (v.phase === "portal") {
+      frame = 4 + Math.min(1, Math.floor((t / DEMON_PORTAL_T) * 2));
+      cx = e.heroX; circleY = HERO_Y + 14; dw = 168;
+    } else {
+      frame = 6 + Math.min(5, Math.floor((t / DEMON_STRIKE_T) * 6));
+      cx = v.x; circleY = v.y + 26; dw = 196;
+    }
+    const dh = (dw * DEMON_CELL_H) / DEMON_CELL_W;
+    ctx.save();
+    if (v.phase === "strike" && frame >= 10) {
+      ctx.globalAlpha = Math.max(0.25, 1 - (t / DEMON_STRIKE_T - 0.66) * 1.8);
+    }
+    ctx.drawImage(
+      demonArrowFramesImg,
+      frame * DEMON_CELL_W, 0, DEMON_CELL_W, DEMON_CELL_H,
+      cx - dw / 2, circleY - dh * 0.92, dw, dh,
+    );
+    ctx.restore();
+  }
+  // 格林機關槍 turret (gunner extra skill): the user's 8 frames —
+  // idle, spin-up, then firing frames 3-8 looped in sync with the
+  // programmatic bullets leaving the muzzle, cooldown smoke after.
+  // Planted in the bottom lane at the densest column and drawn
+  // behind the hero, so dragging past it never hides the hero.
+  if (e.gatling) {
+    const g = e.gatling;
+    const age = e.time - g.start;
+    const firing = e.time >= g.start + GATLING_SPINUP_T && e.time <= g.fireUntil;
+    const frame = age < GATLING_SPINUP_T / 2 ? 0
+      : age < GATLING_SPINUP_T ? 1
+      : firing ? 2 + (Math.floor((age - GATLING_SPINUP_T) / GATLING_FRAME_T) % 6)
+      : e.time < g.fireUntil + 0.22 ? 1 : 0;
+    const dw = (GATLING_DISP_H * GATLING_CELL_W) / GATLING_CELL_H;
+    const jitter = firing ? (Math.random() * 3 - 1.5) : 0;
+    ctx.save();
+    if (e.time > g.fireUntil + 0.22) {
+      ctx.globalAlpha = Math.max(0, 1 - (e.time - g.fireUntil - 0.22) / 0.23);
+    }
+    ctx.beginPath();
+    ctx.ellipse(g.x, GATLING_BASE_Y + 3, 26, 7, 0, 0, Math.PI * 2);
+    ctx.fillStyle = "rgba(0,0,0,0.45)";
+    ctx.fill();
+    if (gatlingFramesImg.complete && gatlingFramesImg.naturalWidth > 0) {
+      ctx.drawImage(
+        gatlingFramesImg, frame * GATLING_CELL_W, 0, GATLING_CELL_W, GATLING_CELL_H,
+        g.x + jitter - dw / 2, GATLING_BASE_Y - GATLING_DISP_H, dw, GATLING_DISP_H,
+      );
+    } else {
+      // Art still loading: plain turret block so the lane still reads.
+      ctx.fillStyle = "#57534e";
+      ctx.beginPath();
+      ctx.roundRect(g.x - 16, GATLING_MUZZLE_Y, 32, GATLING_BASE_Y - GATLING_MUZZLE_Y, 6);
+      ctx.fill();
+      ctx.fillStyle = "#b45309";
+      ctx.fillRect(g.x - 5, GATLING_MUZZLE_Y - 26, 10, 30);
+    }
+    if (firing) {
+      // Programmatic muzzle glow over the sheet's flash, pulsing
+      // with each shot.
+      const pulse = 0.75 + 0.25 * Math.sin(e.time * 90);
+      const glow = ctx.createRadialGradient(
+        g.x, GATLING_MUZZLE_Y - 16, 2, g.x, GATLING_MUZZLE_Y - 16, 34 * pulse,
+      );
+      glow.addColorStop(0, "rgba(254,240,138,0.85)");
+      glow.addColorStop(0.45, "rgba(249,115,22,0.45)");
+      glow.addColorStop(1, "rgba(249,115,22,0)");
+      ctx.fillStyle = glow;
+      ctx.beginPath();
+      ctx.arc(g.x, GATLING_MUZZLE_Y - 16, 34 * pulse, 0, Math.PI * 2);
+      ctx.fill();
+    }
     ctx.restore();
   }
 
@@ -4113,28 +4733,6 @@ function drawGame(ctx: CanvasRenderingContext2D, e: Engine) {
     ctx.restore();
   }
 
-  // Sniper rifle (gunner extra skill): the user's 12 frames in order
-  // beside the hero — idle, muzzle flash peak (damage lands), smoke
-  // and shell, settle. Drawn downscaled from the 196x340 cell so it
-  // stays crisp.
-  if (e.sniperAnim && sniperFramesImg.complete && sniperFramesImg.naturalWidth > 0) {
-    const age = e.time - e.sniperAnim.start;
-    const frame = Math.min(11, Math.max(0, Math.floor(age / SNIPER_FRAME_T)));
-    const dh = 150;
-    const dw = (dh * SNIPER_CELL_W) / SNIPER_CELL_H;
-    const rx = Math.min(W - 42, e.heroX + 42);
-    ctx.save();
-    ctx.beginPath();
-    ctx.ellipse(rx, HERO_Y + 4, 18, 6, 0, 0, Math.PI * 2);
-    ctx.fillStyle = "rgba(0,0,0,0.4)";
-    ctx.fill();
-    ctx.drawImage(
-      sniperFramesImg, frame * SNIPER_CELL_W, 0, SNIPER_CELL_W, SNIPER_CELL_H,
-      rx - dw / 2, HERO_Y + 4 - dh, dw, dh,
-    );
-    ctx.restore();
-  }
-
   // Flying robots (gunner ult): the user's 12 frames — idle, charge,
   // machine-gun fire looped in sync with the 0.16s volleys (bullets
   // leave from the muzzle the firing frames show), then cooldown
@@ -4237,7 +4835,7 @@ interface HudState {
   killsNeed: number; attack: number; time: number;
   skill2Cd: number; ultCd: number; hasSkill2: boolean; hasUlt: boolean;
   projectiles: number; bounce: number; pierce: number;
-  hasSniper: boolean; sniperCd: number; robotsLeft: number; swordLv: number;
+  hasExtra: boolean; extraCd: number; gatlingLeft: number; demonArrowLeft: number; robotsLeft: number; swordLv: number;
   phaseName: string; phaseDesc: string; combo: number; shieldCharges: number;
   hasSkill3: boolean; skill3Cd: number; bonusStars: number; demonStage: boolean;
   skillLv: number; skillMul: number; burstLeft: number; swordArrayHits: number;
@@ -4264,8 +4862,8 @@ function damageRows(e: Engine): DamageRow[] {
     { id: "skill2", label: cls.skill2.name, color: "#34d399", castLabel: "施放", show: b.hasSkill2 },
     { id: "skill3", label: cls.skill3.name, color: "#38bdf8", castLabel: "施放", show: b.hasSkill3 },
     {
-      id: "extra", label: cls.extraSkill?.name ?? "狙擊槍",
-      color: "#fbbf24", castLabel: "施放", show: Boolean(cls.extraSkill) && b.hasSniper,
+      id: "extra", label: cls.extraSkill?.name ?? "格林機關槍",
+      color: "#fbbf24", castLabel: "施放", show: Boolean(cls.extraSkill) && b.hasExtra,
     },
     { id: "ult", label: `大招・${cls.ult.name}`, color: "#f87171", castLabel: "施放", show: b.hasUlt },
     {
@@ -4512,7 +5110,6 @@ export function App() {
     });
   }, []);
 
-
   const cls = CLASSES[save.selectedClass];
   const maxChapter = save.clearedChapter + 1;
 
@@ -4565,6 +5162,7 @@ export function App() {
       last = now;
       const blocked = cards !== null || paused || result !== null || warning;
       if (!blocked) stepEngine(e, dt, saveRef.current.muted);
+      syncGatlingAudio(e, blocked, saveRef.current.muted);
 
       const ctx = canvas.getContext("2d");
       if (ctx) {
@@ -4587,8 +5185,10 @@ export function App() {
           ultCd: Math.max(0, e.ultReadyAt - e.time),
           hasSkill2: e.build.hasSkill2, hasUlt: e.build.hasUlt,
           projectiles: e.build.projectiles, bounce: e.build.bounce, pierce: e.build.pierce,
-          hasSniper: e.build.hasSniper,
-          sniperCd: Math.max(0, e.sniperReadyAt - e.time),
+          hasExtra: e.build.hasExtra,
+          extraCd: Math.max(0, e.extraReadyAt - e.time),
+          gatlingLeft: e.gatling ? Math.max(0, e.gatling.fireUntil - e.time) : 0,
+          demonArrowLeft: e.demonArrow ? e.demonArrow.shots : 0,
           robotsLeft: Math.max(0, e.robotsUntil - e.time),
           swordLv: e.build.swordLv,
           phaseName: e.phaseName, phaseDesc: e.phaseDesc, combo: e.combo,
@@ -4649,7 +5249,10 @@ export function App() {
       }
     };
     raf = requestAnimationFrame(loop);
-    return () => cancelAnimationFrame(raf);
+    return () => {
+      cancelAnimationFrame(raf);
+      stopGatlingAudio(false);
+    };
   }, [screen, cards, paused, result, warning, updateSave]);
 
   const chooseCard = (card: TalentCard) => {
@@ -4657,12 +5260,12 @@ export function App() {
     if (!e) return;
     const hadSkill2 = e.build.hasSkill2;
     const hadUlt = e.build.hasUlt;
-    const hadSniper = e.build.hasSniper;
+    const hadExtra = e.build.hasExtra;
     const hadSkill3 = e.build.hasSkill3;
     e.build = applyTalent(e.build, card.id);
     if (!hadSkill2 && e.build.hasSkill2) e.skill2ReadyAt = e.time + 2.5;
     if (!hadUlt && e.build.hasUlt) e.ultReadyAt = e.time + 4;
-    if (!hadSniper && e.build.hasSniper) e.sniperReadyAt = e.time + 2;
+    if (!hadExtra && e.build.hasExtra) e.extraReadyAt = e.time + 2;
     if (!hadSkill3 && e.build.hasSkill3) e.skill3ReadyAt = e.time + 2;
     if (card.id === "swordup") {
       addFloater(
@@ -4799,14 +5402,14 @@ export function App() {
             {hud?.hasSkill2 && (
               <span>・{cls.skill2.name} {hud.skill2Cd > 0 ? `${hud.skill2Cd.toFixed(0)}s` : "就緒"}</span>
             )}
-            {hud?.hasSniper && (
-              <span>・{cls.extraSkill?.name ?? "狙擊槍"} {hud.sniperCd > 0 ? `${hud.sniperCd.toFixed(0)}s` : "就緒"}</span>
+            {hud?.hasExtra && (
+              <span>・{cls.extraSkill?.name ?? "格林機關槍"} {hud.demonArrowLeft > 0 ? `鎖定齊射 ${hud.demonArrowLeft}發` : hud.gatlingLeft > 0 ? `連發中 ${hud.gatlingLeft.toFixed(1)}s` : hud.extraCd > 0 ? `${hud.extraCd.toFixed(0)}s` : "就緒"}</span>
             )}
             {(hud?.robotsLeft ?? 0) > 0 && <span>・飛行機器人 {hud?.robotsLeft.toFixed(0)}s</span>}
             {cls.evolves && (
               <span>・{(hud?.swordLv ?? 0) >= 1 ? `劍氣 Lv.${hud?.swordLv}（每發打 3 段）` : "飛劍強化 0/3"}</span>
             )}
-            {(hud?.swordArrayHits ?? -1) >= 0 && <span className="font-bold text-sky-300">・御劍劍陣 碰牆 {hud?.swordArrayHits}/3</span>}
+            {(hud?.swordArrayHits ?? -1) >= 0 && <span className="font-bold text-sky-300">・御劍劍陣 碰牆 {hud?.swordArrayHits}/{SWORD_ARRAY_WALL_MAX}</span>}
             {save.equippedPet && (save.pets[save.equippedPet] ?? 0) > 0 && (
               <span className="font-bold" style={{ color: PETS[save.equippedPet].color }}>
                 ・{PETS[save.equippedPet].emoji} {PETS[save.equippedPet].name} Lv.{save.pets[save.equippedPet]}
@@ -4965,7 +5568,7 @@ export function App() {
                   {cls.extraSkill && (
                     <>
                       <br />
-                      {e.build.hasSniper ? `${cls.extraSkill.name} 已取得（傷害 Lv.${e.build.sniperDmgLv}）` : `${cls.extraSkill.name} 未取得`}
+                      {e.build.hasExtra ? `${cls.extraSkill.name} 已取得（傷害 Lv.${e.build.extraDmgLv}／${e.cls === "gunner" ? "持續與寬度" : e.cls === "archer" ? "連段發數" : "冷卻"} Lv.${e.build.extraUpLv}）` : `${cls.extraSkill.name} 未取得`}
                     </>
                   )}
                   {cls.evolves && (
@@ -5546,7 +6149,7 @@ export function App() {
             : <>🐾 還沒帶寵物：天竺鼠LULU 免費已解鎖（光環陪跑吃瓜子），攻擊／Buff／均衡全部共 8 隻，點我去裝備一隻上場</>}
         </button>
         <p className="text-[var(--dim)]">
-          除基本攻擊外技能都有冷卻、不能連放，全部手動按鈕釋放（狙擊槍／閃電鏈自動）；龍血是指數曲線（前期低清得爽、後段跳倍數到數千），普攻後段只剩鋪墊，要靠技能重複疊層（傷害／範圍／冷卻可疊 5 層）與集結質變：集結 3 層技能傷害提升、6 層技能命中減速、9 層技能擊殺返還冷卻、12 層開技能觸發 5 秒集結爆發。留技能等護盾祭司／寶箱龍／惡魔炮擊階段一起開，爆發窗打穿。
+          除基本攻擊外技能都有冷卻、不能連放，全部手動按鈕釋放（獵魔箭／格林機關槍／閃電鏈自動）；龍血是指數曲線（前期低清得爽、後段跳倍數到數千），普攻後段只剩鋪墊，要靠技能重複疊層（傷害／範圍／冷卻可疊 5 層）與集結質變：集結 3 層技能傷害提升、6 層技能命中減速、9 層技能擊殺返還冷卻、12 層開技能觸發 5 秒集結爆發。留技能等護盾祭司／寶箱龍／惡魔炮擊階段一起開，爆發窗打穿。
         </p>
       </div>
 
@@ -5646,10 +6249,10 @@ export function App() {
           <section>
             <h3 className="font-black text-[var(--text)]">四職業技能</h3>
             <ul className="list-disc pl-5">
-              <li><b>弓箭手</b>：箭雨（冷卻 9 秒，手動，怪物密集區持續降箭）；獵手標記（冷卻 12 秒，手動，標記前 6 段受傷 +50%、死亡爆炸）；大招暴風箭（冷卻 20 秒，腳下聚風、暴風向上全貫穿到畫面外，不論中間有幾條龍，整條直線上的龍段全部命中，點按鈕釋放）。</li>
-              <li><b>槍手</b>：基礎單一手槍；手榴彈（冷卻 8 秒，手動，扔向怪物最密集處，單發範圍高傷害）；閃光彈（冷卻 14 秒，手動，範圍暈眩停住 2.5 秒）；狙擊槍（冷卻 7 秒，自動，單一直線高傷害但很細）；大招飛行機器人（冷卻 26 秒，召喚兩台持續機槍掃射約 12 秒，砲彈命中小範圍濺射、濺射與直擊同傷）。</li>
+              <li><b>弓箭手</b>：箭雨（冷卻 9 秒，手動，怪物密集區持續降箭）；獵手標記（冷卻 12 秒，手動，標記前 6 段受傷 +50%、死亡爆炸）；獵魔箭（冷卻 16 秒，自動，6 發強力箭依序在腳下法陣出現、集體飛入漩渦異空間、再在鎖定目標旁出現全數同時攻擊，每發約 1.8 倍攻擊逐發跳字，優先鎖定惡魔段且對惡魔 +50% 傷害，沒有惡魔鎖血量最高段，無視前排阻擋，打死目標後未命中的箭直接換鎖下一個（惡魔優先／最高血）；每發額外附加目標最大 HP 6%（合計 36%，外加基礎傷害全數）、左右鄰段各扣自身最大 HP 3%／發（各合計 18%），只有附加傷害擴散、箭本體單體，附加與本體分開跳字；強化加傷害／發數，附加 % 與合計同步提高）；大招暴風箭（冷卻 20 秒，腳下聚風、暴風向上全貫穿到畫面外，不論中間有幾條龍，整條直線上的龍段全部命中，點按鈕釋放）。</li>
+              <li><b>槍手</b>：基礎單一手槍；手榴彈（冷卻 8 秒，手動，扔向怪物最密集處，單發範圍高傷害）；閃光彈（冷卻 14 秒，手動，範圍暈眩停住 2.5 秒）；格林機關槍（冷卻 12 秒，自動架設在怪物最密集的直線，持續連發 3.6 秒，彈幕寬度約打 3~5 隻，每發約 0.7 倍攻擊、貫穿 1 段、逐發跳字；強化加傷害／持續／寬度；連發音效為真實 M134 格林機槍錄音，<a className="underline" href="https://freesound.org/people/rob762x51/sounds/165042/" target="_blank" rel="noreferrer">rob762x51／Freesound，CC0</a>）；大招飛行機器人（冷卻 26 秒，召喚兩台持續機槍掃射約 12 秒，砲彈命中小範圍濺射、濺射與直擊同傷；每 3 次普攻每台額外射一發貫穿激光、傷害普通砲彈 2.5 倍，計入大招傷害列）。</li>
               <li><b>女法師</b>：普攻魔法彈；隕石術（冷卻 9 秒，手動，怪物密集處法陣預警後一顆大隕石墜落，範圍單發高傷害約 6 倍攻擊，強化加傷害與爆炸範圍）；冰霜新星（冷卻 12 秒，手動，範圍傷害＋減速 50% 持續 3 秒阻擋推進）；閃電鏈（冷卻 7 秒，自動，連鎖跳向附近 6 段、傷害逐跳衰減）；大招星辰殞落（冷卻 36 秒，怪物密集處法陣預警後約 1/3 螢幕星辰轟炸，8 段多段傷害、每段約 2.1 倍攻擊合計約 16.8 倍；強化加段數與範圍、冷卻天賦可縮短）。</li>
-              <li><b>修仙劍客</b>：基礎飛劍，抽到「飛劍強化」一次就變寬幅劍氣、每發橫掃 3 段（主目標全傷、另外兩段 15%→22%→30%），強化越多次橫幅越寬、第三次進化大劍氣，多重一樣分裂成多道劍氣（後期彈跳上限 3 次衰減／加傷害保留，唯一基礎進化）；萬劍訣（冷卻 9 秒，手動，天上持續降下大量飛劍）；御劍劍陣（冷卻 13 秒，手動，3~6 把飛劍結陣飛入戰場不規則斜向移動、碰牆反彈、碰牆第 3 次消散，每把劍碰到龍段各自斬擊扣血跳字、同一段被多把劍碰到就多次扣血，強化加劍數／範圍／速度／傷害但反彈次數不變，不圍繞主角）；大招天劍（冷卻 20 秒，腳下聚劍意、天劍向上全貫穿到畫面外，不論中間有幾條龍，整條直線上的龍段全部命中，高傷害）。</li>
+              <li><b>修仙劍客</b>：基礎飛劍，抽到「飛劍強化」一次就變寬幅劍氣、每發橫掃 3 段（主目標全傷、另外兩段 15%→22%→30%），強化越多次橫幅越寬、第三次進化大劍氣，多重一樣分裂成多道劍氣（後期彈跳上限 3 次衰減／加傷害保留，唯一基礎進化）；萬劍訣（冷卻 9 秒，手動，天上持續降下大量飛劍）；御劍劍陣（冷卻 13 秒，手動，3~6 把飛劍結陣朝怪物最密集處丟出、不規則斜向移動、碰牆反彈、碰牆第 4 次消散，每把劍碰到龍段各自斬擊扣血跳字、同一段被多把劍碰到就多次扣血，強化加劍數／範圍／速度／傷害但反彈次數不變，不圍繞主角）；大招天劍（冷卻 20 秒，腳下聚劍意、天劍向上全貫穿到畫面外，不論中間有幾條龍，整條直線上的龍段全部命中，高傷害）。</li>
             </ul>
           </section>
           <section>
@@ -5675,7 +6278,7 @@ export function App() {
           </section>
           <section>
             <h3 className="font-black text-[var(--text)]">存檔</h3>
-            <p>天賦星星、肉球幣、基礎天賦、通關章節、所選職業與寵物（等級＋上場選擇）自動存檔（本機＋雲端），重開接續。戰鬥中天賦每局重新選。遊玩不耗 token。</p>
+            <p>天賦星星、肉球幣、基礎天賦、通關章節、所選職業與寵物（等級＋上場選擇）自動存在瀏覽器的 localStorage，重開接續。戰鬥中天賦每局重新選。遊玩不耗 token。</p>
           </section>
         </div>
       </details>
