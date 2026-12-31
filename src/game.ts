@@ -115,7 +115,7 @@ export const CLASSES: Record<ClassId, ClassInfo> = {
     id: "mage",
     name: "女法師",
     projectile: "魔法彈",
-    desc: "普攻魔法彈，射速中等、彈體較大。隕石術持續範圍＋閃電鏈連鎖清群，冰霜新星減速阻擋，大招星辰墜落寬幅轟擊；技能齊全，後段靠技能疊層集結打穿。",
+    desc: "普攻魔法彈，射速中等、彈體較大。隕石術範圍單發高傷害＋閃電鏈連鎖清群，冰霜新星減速阻擋，大招星辰殞落約 1/3 螢幕多段轟炸；技能齊全，後段靠技能疊層集結打穿。",
     attack: 11,
     fireRate: 3.6,
     projectileSpeed: 540,
@@ -123,7 +123,7 @@ export const CLASSES: Record<ClassId, ClassInfo> = {
     color: "#a78bfa",
     skill2: {
       name: "隕石術",
-      desc: "手動釋放：在怪物最密集的區域降下火球隕石，持續數秒範圍傷害",
+      desc: "手動釋放：在怪物最密集處出現法陣預警，隨後一顆大隕石墜落爆炸，範圍內每段單發高傷害（約 6 倍攻擊）；強化可加單發傷害與爆炸半徑、縮短冷卻",
       cooldown: 12,
     },
     extraSkill: {
@@ -137,9 +137,9 @@ export const CLASSES: Record<ClassId, ClassInfo> = {
       cooldown: 16,
     },
     ult: {
-      name: "星辰墜落",
-      desc: "手動釋放：召喚星辰墜落，轟擊正前方一整條寬幅範圍，巨額傷害",
-      cooldown: 30,
+      name: "星辰殞落",
+      desc: "手動釋放：在怪物最密集處出現法陣預警，隨後星辰轟炸約 1/3 螢幕範圍，8 段多段傷害（每段約 2.1 倍攻擊、合計約 16.8 倍，每段各自跳字）；強化加段數與範圍，冷卻天賦可縮短",
+      cooldown: 50,
     },
   },
 };
@@ -455,6 +455,8 @@ export function availableTalents(
   build: BattleBuild, cls: ClassInfo, ctx: TalentContext = {},
 ): TalentCard[] {
   const cards: TalentCard[] = [];
+  /** Seconds with at most one decimal (50 -> "50", 25.6 -> "25.6"). */
+  const sec = (v: number) => (Math.round(v * 10) / 10).toString();
   const push = (
     id: TalentId, title: string, desc: string, tag: string,
     rarity: TalentRarity = "green", weight?: number,
@@ -509,33 +511,85 @@ export function availableTalents(
   push("crit", "暴擊", `暴擊率 +12%（暴擊 2 倍傷害，目前 ${Math.round(build.critChance * 100)}%）`, "暴擊");
 
   if (!build.hasSkill2) {
-    push("skill2", `取得技能：${cls.skill2.name}`, cls.skill2.desc, "第二技能", "blue");
+    push("skill2", `取得技能：${cls.skill2.name}`, `${cls.skill2.desc}（冷卻 ${cls.skill2.cooldown} 秒）`, "第二技能", "blue");
   } else {
-    push("skill2dmg", `${cls.skill2.name}・傷害疊層`, `${cls.skill2.name}傷害 +55%（可重複疊至 5 層，計入技能集結）`, "技能疊層", "gold");
+    // Damage layers multiply x1.65 in the engine for every class.
+    // Mage cards spell out the meteor's single-hit coefficient
+    // (6.0x base, x1.65/damage layer, +22% additive/area layer).
+    const meteorMul = (dmgLv: number) =>
+      6.0 * Math.pow(1.65, dmgLv) * (1 + 0.22 * build.skill2AreaLv);
+    push(
+      "skill2dmg",
+      `${cls.skill2.name}・傷害疊層`,
+      cls.id === "mage"
+        ? `隕石術單發傷害 +65%（目前約 ${meteorMul(build.skill2DmgLv).toFixed(1)} 倍攻擊 → ${meteorMul(build.skill2DmgLv + 1).toFixed(1)} 倍，可重複疊至 5 層，計入技能集結）`
+        : `${cls.skill2.name}傷害 +65%（可重複疊至 5 層，計入技能集結）`,
+      "技能疊層",
+      "gold",
+    );
     push(
       "skill2area",
       `${cls.skill2.name}・範圍`,
       cls.id === "gunner"
         ? "手榴彈爆炸範圍 +25%"
-        : `${cls.skill2.name}範圍與持續時間增加`,
+        : cls.id === "mage"
+          ? `隕石術爆炸半徑 +15（${88 + build.skill2AreaLv * 15} → ${103 + build.skill2AreaLv * 15}）、單發傷害 +22%（範圍層之間加算）`
+          : `${cls.skill2.name}範圍與持續時間增加`,
       "技能加強",
       "blue",
     );
-    push("skill2cd", `${cls.skill2.name}・冷卻`, `${cls.skill2.name}冷卻 -18%`, "技能加強", "blue");
+    push(
+      "skill2cd",
+      `${cls.skill2.name}・冷卻`,
+      cls.id === "mage"
+        ? `隕石術冷卻 -18%（${sec(12 * Math.pow(0.82, build.skill2CdLv))} 秒 → ${sec(12 * Math.pow(0.82, build.skill2CdLv + 1))} 秒）`
+        : `${cls.skill2.name}冷卻 -18%`,
+      "技能加強",
+      "blue",
+    );
   }
 
   if (!build.hasUlt) {
-    push("ult", `取得大招：${cls.ult.name}`, cls.ult.desc, "大招", "gold", 1.0);
+    push("ult", `取得大招：${cls.ult.name}`, `${cls.ult.desc}（冷卻 ${cls.ult.cooldown} 秒）`, "大招", "gold", 1.0);
   } else {
-    push("ultdmg", `${cls.ult.name}・傷害疊層`, `${cls.ult.name}傷害 +60%（可重複疊至 5 層，計入技能集結）`, "技能疊層", "gold");
+    // Mage 星辰殞落 numbers mirror the engine: 2.1x attack per tick,
+    // 8 ticks base (+1 per ult-width layer), x1.7/damage layer,
+    // ~1/3-screen zone (+8% range/width layer), CD 50s x0.8/CD layer.
+    const starTicks = 8 + build.ultWidthLv;
+    const starTickMul = (dmgLv: number) => 2.1 * Math.pow(1.7, dmgLv);
+    push(
+      "ultdmg",
+      `${cls.ult.name}・傷害疊層`,
+      cls.id === "mage"
+        ? `星辰殞落每段傷害 +70%（目前每段約 ${starTickMul(build.ultDmgLv).toFixed(1)} 倍攻擊、${starTicks} 段合計約 ${(starTickMul(build.ultDmgLv) * starTicks).toFixed(1)} 倍 → 每段約 ${starTickMul(build.ultDmgLv + 1).toFixed(1)} 倍、合計約 ${(starTickMul(build.ultDmgLv + 1) * starTicks).toFixed(1)} 倍，可重複疊至 5 層，計入技能集結）`
+        : `${cls.ult.name}傷害 +70%（可重複疊至 5 層，計入技能集結）`,
+      "技能疊層",
+      "gold",
+    );
     push(
       "ultwidth",
-      cls.id === "gunner" ? `${cls.ult.name}・持續` : `${cls.ult.name}・寬度`,
-      cls.id === "gunner" ? "飛行機器人持續時間 +35%" : `${cls.ult.name}打擊寬度 +35%`,
+      cls.id === "gunner"
+        ? `${cls.ult.name}・持續`
+        : cls.id === "mage"
+          ? `${cls.ult.name}・轟炸`
+          : `${cls.ult.name}・寬度`,
+      cls.id === "gunner"
+        ? "飛行機器人持續時間 +35%"
+        : cls.id === "mage"
+          ? `星辰殞落轟炸多 1 段傷害（${starTicks} 段 → ${starTicks + 1} 段）、範圍 +8%（基礎約 1/3 螢幕）`
+          : `${cls.ult.name}打擊寬度 +35%`,
       "大招加強",
       "blue",
     );
-    push("ultcd", `${cls.ult.name}・冷卻`, `${cls.ult.name}冷卻 -20%`, "大招加強", "blue");
+    push(
+      "ultcd",
+      `${cls.ult.name}・冷卻`,
+      cls.id === "mage"
+        ? `星辰殞落冷卻 -20%（${sec(50 * Math.pow(0.8, build.ultCdLv))} 秒 → ${sec(50 * Math.pow(0.8, build.ultCdLv + 1))} 秒）`
+        : `${cls.ult.name}冷卻 -20%`,
+      "大招加強",
+      "blue",
+    );
   }
 
   if (cls.extraSkill) {

@@ -379,6 +379,65 @@ loadAsset(import("./assets/fire-laser"), (url) => {
 });
 const LASER_CELL_W = 180;
 const LASER_CELL_H = 320;
+// 女法師隕石術： the user's 12-frame sheet (4x3: 法陣預警 -> 隕石落下
+// x3 -> 撞擊 -> 爆炸閃光 -> 蘑菇雲 x2 -> 煙塵 x2 -> 隕石坑 x2), cut
+// into 180x320 cells in sheet order, border flood-fill white keying +
+// near-white alpha ramp, palette-quantised. One big meteor, one blast:
+// the warning frames play over the densest spot, then the single
+// explosion frame deals the whole damage at once (no sustained rain).
+const meteorFramesImg = new Image();
+loadAsset(import("./assets/meteor-frames"), (url) => {
+  meteorFramesImg.src = url;
+});
+const METEOR_CELL_W = 180;
+const METEOR_CELL_H = 320;
+const METEOR_HIT_T = 0.6; // impact frame (Frame 05 撞擊): damage lands here
+const METEOR_END_T = 2.05; // crater wisp faded out
+/** Frame index by meteor age: warning circle, meteor growing as it
+ *  falls (1-3), impact (4, damage), flash/mushroom/smoke/crater. */
+function meteorFrame(age: number): number {
+  if (age < 0.15) return 0;
+  if (age < 0.3) return 1;
+  if (age < 0.45) return 2;
+  if (age < METEOR_HIT_T) return 3;
+  if (age < 0.74) return 4;
+  if (age < 0.88) return 5;
+  if (age < 1.04) return 6;
+  if (age < 1.2) return 7;
+  if (age < 1.38) return 8;
+  if (age < 1.56) return 9;
+  if (age < 1.78) return 10;
+  return 11;
+}
+// 女法師大招星辰殞落： the user's 12-frame sheet (4x3: 法陣預警 x3 ->
+// 多色星辰轟炸 x6 -> 煙塵隕石坑 x3), cut into 240x240 cells in sheet
+// order, border flood-fill white keying + gentle pale-band alpha ramp
+// (enclosed white cores stay opaque, palette-quantised). Frames 1-3
+// telegraph the zone, frames 4-9 loop while it bombards with multi-hit
+// ticks (each tick its own damage floater), frames 10-12 crater out.
+// The base zone is 300x300 on the 420x640 field — about 1/3 of the
+// screen — centred on the densest spot; CD 50s (ult-CD talent -20%/lv).
+const starfallFramesImg = new Image();
+loadAsset(import("./assets/starfall-frames"), (url) => {
+  starfallFramesImg.src = url;
+});
+const STARFALL_CELL = 240;
+const STARFALL_WARN_T = 0.45; // frames 1-3: magic-circle warning
+const STARFALL_FRAME_T = 0.12; // frames 4-9 loop while bombarding
+const STARFALL_TICK_T = 0.24; // one damage tick every 2 loop frames
+const STARFALL_BASE_TICKS = 8; // +1 tick per ult-width talent level
+const STARFALL_TICK_MUL = 2.1; // per tick; 8 ticks = 16.8x attack total
+const STARFALL_END_T = 0.45; // frames 10-12: smoke / crater fade
+/** Frame index by starfall age: warning 0-2, bombardment loop 3-8
+ *  (frames 4-9), crater 9-11. */
+function starfallFrame(age: number, ticks: number): number {
+  if (age < STARFALL_WARN_T) return Math.min(2, Math.floor(age / 0.15));
+  const bombardEnd = STARFALL_WARN_T + ticks * STARFALL_TICK_T;
+  if (age < bombardEnd) {
+    return 3 + (Math.floor((age - STARFALL_WARN_T) / STARFALL_FRAME_T) % 6);
+  }
+  return Math.min(11, 9 + Math.floor((age - bombardEnd) / 0.15));
+}
 
 // Dragon atlas cut from the user's gridded five-colour dragon sheet
 // (jade / ice / flame / thunder / gold), one 176px cell per sprite,
@@ -556,6 +615,12 @@ interface Grenade {
   x: number; y: number; tx: number; ty: number; radius: number;
   start: number; hitDone: boolean;
 }
+/** Mage 隕石術： one big meteor telegraphed on the densest spot; the
+ *  whole damage lands in a single blast on the impact frame. */
+interface Meteor {
+  x: number; y: number; radius: number;
+  start: number; hitDone: boolean;
+}
 interface Floater { x: number; y: number; text: string; color: string; until: number; big: boolean }
 interface Particle { x: number; y: number; vx: number; vy: number; until: number; color: string; r: number }
 /** One falling arrow/sword inside a 箭雨 / 萬劍訣 zone. */
@@ -584,8 +649,16 @@ interface SniperAnim { x: number; y: number; start: number; hitDone: boolean }
  *  vertically from the cast position; column damage is applied once,
  *  when the pierce frame (Frame 06) shows. */
 interface UltAnim {
-  cls: "archer" | "swordsman" | "mage"; x: number; width: number; dmg: number;
+  cls: "archer" | "swordsman"; x: number; width: number; dmg: number;
   start: number; hitDone: boolean;
+}
+/** Mage 星辰殞落： a ~1/3-screen bombardment zone on the densest spot.
+ *  Frames 1-3 warn, frames 4-9 loop while ticks land (each tick hits
+ *  every segment in the ellipse and floats its own number), then the
+ *  crater frames play out. dmg is per tick, frozen at cast time. */
+interface Starfall {
+  x: number; y: number; width: number; dmg: number;
+  ticks: number; ticksDone: number; start: number;
 }
 /** Mage 閃電鏈 visual: jagged polyline hero -> chained segments. */
 interface ChainFx { pts: Array<{ x: number; y: number }>; until: number; color?: string }
@@ -605,6 +678,7 @@ interface Engine {
   fireballs: Fireball[];
   fallingOrbs: FallingOrb[];
   ultAnim: UltAnim | null;
+  starfall: Starfall | null;
   heroX: number;
   heroTargetX: number;
   time: number;
@@ -624,6 +698,7 @@ interface Engine {
   sniperAnim: SniperAnim | null;
   chainFx: ChainFx[];
   grenades: Grenade[];
+  meteors: Meteor[];
   robotsUntil: number;
   robotsStart: number;
   robotFireAt: number;
@@ -825,10 +900,10 @@ function createEngine(
     },
     segments,
     projectiles: [], floaters: [], particles: [], zones: [], fireballs: [], fallingOrbs: [],
-    ultAnim: null, heroX: W / 2, heroTargetX: W / 2, time: 0, fireTimer: 0.4,
+    ultAnim: null, starfall: null, heroX: W / 2, heroTargetX: W / 2, time: 0, fireTimer: 0.4,
     fireAnim: 0, kills: 0, total, battleLv: 1, killsIntoLv: 0, pendingLevels: 0,
     runBonus: 0, demonPenalty: 0, stunUntil: 0, skill2ReadyAt: 0, ultReadyAt: 0,
-    sniperReadyAt: 0, sniperAnim: null, chainFx: [], grenades: [], robotsUntil: 0, robotsStart: 0, robotFireAt: 0,
+    sniperReadyAt: 0, sniperAnim: null, chainFx: [], grenades: [], meteors: [], robotsUntil: 0, robotsStart: 0, robotFireAt: 0,
     speedMul: 1, demonStage, phaseIdx: -1, phaseName: "", phaseDesc: "",
     phaseKillsStart: 0, banner: "", bannerUntil: 0, combo: 0, comboUntil: 0,
     bestCombo: 0,
@@ -1364,6 +1439,26 @@ function castSkill2(e: Engine, muted: boolean) {
     if (!muted) beep(300, 0.15, "triangle", 0.05, 140);
     return;
   }
+  if (e.cls === "mage") {
+    // 隕石術: manual cast, magic-circle telegraph on the densest spot,
+    // then ONE big meteor falls and the whole damage lands in a single
+    // area blast on the impact frame (no sustained multi-meteor rain).
+    // Radius matches the old zone (88 + 15/area lv); the area talent
+    // also adds +22% damage per level, replacing the old zone's extra
+    // duration ticks so a full build never totals less than before.
+    const pt = densestPoint(e);
+    if (!pt) return;
+    e.meteors.push({
+      x: pt.x, y: pt.y,
+      radius: 88 + e.build.skill2AreaLv * 15,
+      start: e.time, hitDone: false,
+    });
+    e.skill2ReadyAt = e.time + cls.skill2.cooldown * Math.pow(0.82, e.build.skill2CdLv);
+    e.dmgStats.skill2.casts += 1;
+    addFloater(e, pt.x, pt.y - 52, cls.skill2.name, cls.color, true);
+    if (!muted) beep(880, 0.5, "sawtooth", 0.05, 110); // falling whistle
+    return;
+  }
   const pt = densestPoint(e);
   if (!pt) return;
   const areaLv = e.build.skill2AreaLv;
@@ -1401,9 +1496,36 @@ function castUlt(e: Engine, muted: boolean): boolean {
     if (!muted) beep(520, 0.3, "square", 0.06, 880);
     return true;
   }
-  const baseWidth = e.cls === "swordsman" ? 110 : e.cls === "mage" ? 240 : 100;
+  if (e.cls === "mage") {
+    // 星辰殞落: bombard the densest spot with a ~1/3-screen zone
+    // (300x300 base). Frames 1-3 warn, frames 4-9 loop through
+    // 8 multi-hit ticks of 2.1x attack (16.8x total — up from the old
+    // single 6.5x column, matching the CD 30 -> 50s raise). The
+    // ult-width talent adds +1 tick and +8% range per level instead
+    // of +35% width, so the zone never swallows the whole field in
+    // one pick; ult-damage stacks x1.7/layer and ult-CD -20%/layer
+    // as for every class.
+    const width = Math.min(W, 300 * Math.pow(1.08, e.build.ultWidthLv));
+    const pt = densestPoint(e) ?? { x: e.heroX, y: 300 };
+    const half = width / 2;
+    e.starfall = {
+      x: Math.max(half, Math.min(W - half, pt.x)),
+      y: Math.max(half, Math.min(H - 60 - half, pt.y)),
+      width,
+      dmg: currentAttack(e) * STARFALL_TICK_MUL * Math.pow(1.7, e.build.ultDmgLv),
+      ticks: STARFALL_BASE_TICKS + e.build.ultWidthLv,
+      ticksDone: 0,
+      start: e.time,
+    };
+    e.ultReadyAt = e.time + cls.ult.cooldown * Math.pow(0.8, e.build.ultCdLv);
+    e.dmgStats.ult.casts += 1;
+    addFloater(e, e.heroX, HERO_Y - 120, cls.ult.name, "#fde047", true);
+    if (!muted) beep(1046, 0.55, "sawtooth", 0.05, 156); // falling stars whistle
+    return true;
+  }
+  const baseWidth = e.cls === "swordsman" ? 110 : 100;
   const width = baseWidth * Math.pow(1.35, e.build.ultWidthLv);
-  const baseMul = e.cls === "swordsman" ? 13 : e.cls === "mage" ? 6.5 : 13.5; // archer ult buffed 12->13.5
+  const baseMul = e.cls === "swordsman" ? 13 : 13.5; // archer ult buffed 12->13.5
   const dmg = currentAttack(e) * baseMul * Math.pow(1.7, e.build.ultDmgLv);
   // Launch the 8-frame sheet animation from the cast position; it
   // charges at the hero's feet, then travels vertically upward. The
@@ -1413,7 +1535,7 @@ function castUlt(e: Engine, muted: boolean): boolean {
   e.ultReadyAt = e.time + cls.ult.cooldown * Math.pow(0.8, e.build.ultCdLv);
   e.dmgStats.ult.casts += 1;
   addFloater(e, e.heroX, HERO_Y - 120, cls.ult.name, "#fde047", true);
-  if (!muted) beep(e.cls === "swordsman" ? 392 : e.cls === "mage" ? 523 : 330, 0.45, "sawtooth", 0.07, 1568);
+  if (!muted) beep(e.cls === "swordsman" ? 392 : 330, 0.45, "sawtooth", 0.07, 1568);
   return true;
 }
 
@@ -1488,7 +1610,7 @@ function tryCastSkill3(e: Engine, muted: boolean): boolean {
   }
   if (e.cls === "mage") {
     // 冰霜新星: cluster damage + 50% slow for 3s — buys time / blocks
-    // the push while the meteor zone and chain lightning work.
+    // the push while the meteor telegraphs and chain lightning works.
     const radius = 105 + lv * 16;
     e.dmgStats.skill3.casts += 1;
     burst(e, pt.x, pt.y, "#a5f3fc", 36);
@@ -2078,18 +2200,46 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
   }
   e.grenades = e.grenades.filter((g) => e.time < g.start + GRENADE_END_T);
 
+  // --- mage meteor: telegraph frames fall over the densest spot, then
+  // the impact frame detonates ONE area blast. Single-hit coefficient
+  // 6.0x attack (old sustained zone totalled 0.45 x 12 ticks = 5.4x on
+  // a segment that stayed the whole 3s), damage talent stacks x1.65
+  // per layer as before, and each area layer adds +22% damage on top
+  // of the wider radius — that replaces the old zone's +0.7s duration
+  // per area layer, so every enhancement level totals at least the
+  // old full-duration damage, delivered in one hit.
+  for (const m of e.meteors) {
+    if (!m.hitDone && e.time >= m.start + METEOR_HIT_T) {
+      m.hitDone = true;
+      burst(e, m.x, m.y, "#fb923c", 42);
+      burst(e, m.x, m.y, "#fde68a", 24);
+      e.shake = Math.max(e.shake, 0.3);
+      if (!muted) beep(70, 0.45, "sawtooth", 0.12, 32);
+      const dmg = atk * 6.0
+        * Math.pow(1.65, e.build.skill2DmgLv)
+        * (1 + 0.22 * e.build.skill2AreaLv);
+      for (const seg of [...e.segments]) {
+        if (!seg.alive || seg.s <= 0) continue;
+        const pos = pathPos(seg.s);
+        if (Math.hypot(pos.x - m.x, pos.y - m.y) <= m.radius + SEG_R) {
+          damageSegment(e, seg, dmg, { skill: true, source: "skill2" });
+        }
+      }
+    }
+  }
+  e.meteors = e.meteors.filter((m) => e.time < m.start + METEOR_END_T);
+
   // Skill 2 / skill 3 / ult are manual buttons now (timing matters);
   // only the gunner sniper stays automatic.
   const skillMul = Math.pow(1.65, e.build.skill2DmgLv);
   for (const zone of e.zones) {
     if (e.time < zone.until && e.time >= zone.tickAt) {
       zone.tickAt = e.time + 0.25;
-      // Sustained zone vs the gunner's one-shot grenade (5.2x attack
-      // per segment): 12 ticks over 3s. Archer tick buffed 0.45->0.52
-      // (lowest attack of the zone classes, skill DPS lagged); mage
-      // 0.45 and swordsman 0.42 unchanged — targeted buffs only, no
-      // overall inflation, chapter difficulty untouched.
-      const mul = zone.slow ? 0.3 : zone.kind === "archer" ? 0.52 : zone.kind === "mage" ? 0.45 : 0.42;
+      // Sustained zone vs the one-shot grenade / meteor: 12 ticks over
+      // 3s. Archer tick buffed 0.45->0.52 (lowest attack of the zone
+      // classes, skill DPS lagged); swordsman 0.42 unchanged —
+      // targeted buffs only, no overall inflation.
+      const mul = zone.slow ? 0.3 : zone.kind === "archer" ? 0.52 : 0.42;
       for (const seg of [...e.segments]) {
         if (!seg.alive || seg.s <= 0) continue;
         const pos = pathPos(seg.s);
@@ -2125,7 +2275,7 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
       if (drop.y >= drop.groundY) {
         drop.y = drop.groundY;
         drop.landedAt = e.time;
-        burst(e, drop.groundX, drop.groundY, zone.kind === "mage" ? "#fb923c" : zone.kind === "archer" ? "#7dd3fc" : "#a5f3fc", 3);
+        burst(e, drop.groundX, drop.groundY, zone.kind === "archer" ? "#7dd3fc" : "#a5f3fc", 3);
       }
     }
     zone.drops = zone.drops.filter((d) => d.landedAt === 0 || e.time < d.landedAt + 0.55);
@@ -2590,12 +2740,46 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
     p.y += p.vy * dt;
     p.vy += 260 * dt;
   }
+  // --- 星辰殞落： after the warning frames, frames 4-9 loop and a
+  // damage tick lands every STARFALL_TICK_T — every segment inside
+  // the ~1/3-screen ellipse takes the tick and floats its own number,
+  // so a segment that stays in the zone eats all 8+ ticks. Targets
+  // are collected per tick so kills/splits cannot shrink the set.
+  if (e.starfall) {
+    const sf = e.starfall;
+    while (
+      sf.ticksDone < sf.ticks
+      && e.time >= sf.start + STARFALL_WARN_T + sf.ticksDone * STARFALL_TICK_T
+    ) {
+      sf.ticksDone += 1;
+      e.shake = Math.max(e.shake, 0.16);
+      burst(e, sf.x, sf.y, "#c4b5fd", 16);
+      burst(e, sf.x, sf.y, "#fde68a", 10);
+      if (!muted) beep(sf.ticksDone % 2 === 0 ? 82 : 64, 0.28, "sawtooth", 0.1, 36);
+      const r = sf.width / 2 + SEG_R;
+      const targets = e.segments.filter((seg) => {
+        if (!seg.alive || seg.s <= 0) return false;
+        const pos = pathPos(seg.s);
+        const dx = (pos.x - sf.x) / r;
+        const dy = (pos.y - sf.y) / r;
+        return dx * dx + dy * dy <= 1;
+      });
+      for (const seg of targets) {
+        if (!seg.alive) continue;
+        const pos = pathPos(seg.s);
+        burst(e, pos.x, pos.y, "#c4b5fd", 5);
+        damageSegment(e, seg, sf.dmg, { skill: true, source: "ult" });
+      }
+    }
+    const endAt = sf.start + STARFALL_WARN_T + sf.ticks * STARFALL_TICK_T + STARFALL_END_T;
+    if (e.time >= endAt) e.starfall = null;
+  }
   // --- ultimate animation: column damage lands on the pierce frame.
   // 天劍 / 暴風箭 pierce the FULL height of the screen and out the
   // top: every segment in the lane is hit, however many dragons are
   // stacked in between — no first-dragon stop, no hit cap. Targets
   // are collected first so kills/splits during the volley cannot
-  // shrink the set. (星辰墜落 shares the same full-height column.)
+  // shrink the set.
   if (e.ultAnim) {
     const anim = e.ultAnim;
     if (!anim.hitDone && e.time >= anim.start + ULT_PIERCE_FRAME * ULT_FRAME_T) {
@@ -2610,7 +2794,7 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
       for (const seg of targets) {
         if (!seg.alive) continue;
         const pos = pathPos(seg.s);
-        burst(e, pos.x, pos.y, anim.cls === "swordsman" ? "#fde68a" : anim.cls === "mage" ? "#c4b5fd" : "#6ee7b7", 6);
+        burst(e, pos.x, pos.y, anim.cls === "swordsman" ? "#fde68a" : "#6ee7b7", 6);
         damageSegment(e, seg, anim.dmg, { skill: true, source: "ult" });
       }
     }
@@ -2789,27 +2973,29 @@ function drawGame(ctx: CanvasRenderingContext2D, e: Engine) {
         skillRainImg, 32, row * 60, 116, 60,
         zone.x - w / 2, zone.y + 4 - h / 2, w, h,
       );
-    } else if (zone.kind === "mage") {
-      // Meteor zone ground: scorched magic circle with rotating runes
-      // (placeholder FX until the user's mage skill art arrives).
-      ctx.globalAlpha = 0.5 * alpha;
-      ctx.fillStyle = "rgba(249,115,22,0.16)";
-      ctx.beginPath();
-      ctx.arc(zone.x, zone.y, zone.radius, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.strokeStyle = "#fb923c";
-      ctx.lineWidth = 2.5;
-      ctx.beginPath();
-      ctx.arc(zone.x, zone.y, zone.radius * 0.82, 0, Math.PI * 2);
-      ctx.stroke();
-      ctx.fillStyle = "#fdba74";
-      for (let i = 0; i < 10; i += 1) {
-        const a = e.time * 1.6 + (i / 10) * Math.PI * 2;
-        ctx.beginPath();
-        ctx.arc(zone.x + Math.cos(a) * zone.radius * 0.91, zone.y + Math.sin(a) * zone.radius * 0.91, 3, 0, Math.PI * 2);
-        ctx.fill();
-      }
     }
+    ctx.restore();
+  }
+
+  // Mage meteor telegraph ring under the dragons: the blast radius
+  // stays readable while the magic circle warns and the meteor falls;
+  // the sheet frames themselves draw over the dragons further down.
+  for (const m of e.meteors) {
+    const age = e.time - m.start;
+    if (age >= METEOR_HIT_T) continue;
+    ctx.save();
+    ctx.globalAlpha = 0.35 + 0.3 * Math.min(1, age / METEOR_HIT_T);
+    ctx.fillStyle = "rgba(249,115,22,0.14)";
+    ctx.beginPath();
+    ctx.arc(m.x, m.y, m.radius, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = "#fb923c";
+    ctx.lineWidth = 2.5;
+    ctx.setLineDash([7, 6]);
+    ctx.beginPath();
+    ctx.arc(m.x, m.y, m.radius, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.setLineDash([]);
     ctx.restore();
   }
 
@@ -3241,42 +3427,37 @@ function drawGame(ctx: CanvasRenderingContext2D, e: Engine) {
     }
   }
 
-  // Mage meteor zone: individual fireball meteors raining diagonally
-  // into the circle, bursting on landing (placeholder FX).
-  for (const zone of e.zones) {
-    if (zone.kind !== "mage") continue;
-    for (const drop of zone.drops) {
-      const landed = drop.landedAt > 0;
-      const fade = landed
-        ? Math.max(0, 1 - Math.max(0, e.time - drop.landedAt - 0.25) / 0.3)
-        : 1;
-      if (fade <= 0) continue;
-      const mx = drop.groundX - (drop.groundY - drop.y) * 0.38;
-      ctx.save();
-      ctx.globalAlpha = fade;
-      if (!landed) {
-        const trail = ctx.createLinearGradient(mx, drop.y, mx - 26, drop.y - 52);
-        trail.addColorStop(0, "rgba(249,115,22,0.75)");
-        trail.addColorStop(1, "rgba(249,115,22,0)");
-        ctx.strokeStyle = trail;
-        ctx.lineWidth = 7 * drop.scale;
-        ctx.lineCap = "round";
-        ctx.beginPath();
-        ctx.moveTo(mx, drop.y);
-        ctx.lineTo(mx - 26, drop.y - 52);
-        ctx.stroke();
-      }
-      const r = (landed ? 13 : 8.5) * drop.scale;
-      const g = ctx.createRadialGradient(mx, drop.y, 1, mx, drop.y, r);
+  // Mage 隕石術： the user's 12 frames over the dragons — magic-circle
+  // telegraph, one big meteor growing as it falls, impact (damage
+  // lands in stepEngine on that frame), flash, mushroom cloud, smoke
+  // and the crater wisp. Blast width scales with the damage radius;
+  // the cell bottom (circle / crater) anchors below the target point.
+  for (const m of e.meteors) {
+    const age = e.time - m.start;
+    const frame = meteorFrame(age);
+    const dw = Math.min(340, m.radius * 2.15);
+    const dh = (dw * METEOR_CELL_H) / METEOR_CELL_W;
+    ctx.save();
+    if (frame === 11) ctx.globalAlpha = Math.max(0, 1 - (age - 1.78) / (METEOR_END_T - 1.78));
+    if (meteorFramesImg.complete && meteorFramesImg.naturalWidth > 0) {
+      ctx.drawImage(
+        meteorFramesImg,
+        (frame % 4) * METEOR_CELL_W, Math.floor(frame / 4) * METEOR_CELL_H,
+        METEOR_CELL_W, METEOR_CELL_H,
+        m.x - dw / 2, m.y + m.radius * 0.55 - dh, dw, dh,
+      );
+    } else if (age >= METEOR_HIT_T) {
+      // Art still loading: plain blast disc so the hit still reads.
+      const g = ctx.createRadialGradient(m.x, m.y, 2, m.x, m.y, m.radius);
       g.addColorStop(0, "#fff7ed");
-      g.addColorStop(0.45, "#fb923c");
+      g.addColorStop(0.45, "rgba(251,146,60,0.85)");
       g.addColorStop(1, "rgba(220,38,38,0)");
       ctx.fillStyle = g;
       ctx.beginPath();
-      ctx.arc(mx, drop.y, r, 0, Math.PI * 2);
+      ctx.arc(m.x, m.y, m.radius, 0, Math.PI * 2);
       ctx.fill();
-      ctx.restore();
     }
+    ctx.restore();
   }
 
   // Mage chain lightning: jagged violet arcs hero -> chained segments.
@@ -3415,47 +3596,57 @@ function drawGame(ctx: CanvasRenderingContext2D, e: Engine) {
   // width upgrades widen it along with the damage column. From the
   // pierce frame on, a faint full-height column trail (top edge to
   // hero) shows the lane it tore through every dragon in between.
-  if (e.ultAnim && e.ultAnim.cls === "mage") {
-    // 星辰墜落 (placeholder FX): stars streak down across the wide
-    // column and burst when the damage lands on the pierce frame.
-    const anim = e.ultAnim;
-    const age = e.time - anim.start;
-    const hitAt = ULT_PIERCE_FRAME * ULT_FRAME_T;
+  // 星辰殞落： the user's 12 frames over the dragons — magic-circle
+  // warning (frames 1-3, dashed ellipse shows the exact ~1/3-screen
+  // bombardment zone), frames 4-9 looping while the multi-hit ticks
+  // land in stepEngine, then smoke/crater frames 10-12 fading out.
+  // The frame is drawn a touch wider than the damage ellipse; its
+  // impact centre sits a little below the cell middle.
+  if (e.starfall) {
+    const sf = e.starfall;
+    const age = e.time - sf.start;
+    const frame = starfallFrame(age, sf.ticks);
+    const dw = sf.width * 1.06;
     ctx.save();
-    const lane = ctx.createLinearGradient(anim.x - anim.width / 2, 0, anim.x + anim.width / 2, 0);
-    lane.addColorStop(0, "rgba(167,139,250,0)");
-    lane.addColorStop(0.5, "rgba(167,139,250,0.22)");
-    lane.addColorStop(1, "rgba(167,139,250,0)");
-    ctx.fillStyle = lane;
-    ctx.fillRect(anim.x - anim.width / 2, 0, anim.width, HERO_Y - 30);
-    for (let i = 0; i < 18; i += 1) {
-      const frac = ((Math.sin(i * 127.1 + anim.start * 13.7) * 43758.5453) % 1 + 1) % 1;
-      const delay = (i % 6) * 0.055;
-      const t = Math.min(1, Math.max(0, (age - delay) / hitAt));
-      if (t <= 0) continue;
-      const sx = anim.x + (frac - 0.5) * anim.width * 0.94 + t * 34;
-      const sy = -24 + t * (HERO_Y - 60);
-      const fade = age > hitAt ? Math.max(0, 1 - (age - hitAt) / 0.3) : 1;
-      ctx.globalAlpha = fade;
-      ctx.strokeStyle = "rgba(196,181,253,0.8)";
-      ctx.lineWidth = 3;
-      ctx.lineCap = "round";
+    if (age < STARFALL_WARN_T) {
+      const pulse = 0.55 + 0.35 * Math.sin(age * 22);
+      ctx.globalAlpha = pulse;
+      ctx.fillStyle = "rgba(167,139,250,0.13)";
       ctx.beginPath();
-      ctx.moveTo(sx, sy);
-      ctx.lineTo(sx - 13, sy - 44);
+      ctx.ellipse(sf.x, sf.y, sf.width / 2, sf.width / 2, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = "#c4b5fd";
+      ctx.lineWidth = 2.5;
+      ctx.setLineDash([8, 6]);
       ctx.stroke();
-      const g = ctx.createRadialGradient(sx, sy, 1, sx, sy, 13);
-      g.addColorStop(0, "#ffffff");
-      g.addColorStop(0.45, "#c4b5fd");
+      ctx.setLineDash([]);
+      ctx.globalAlpha = 1;
+    }
+    if (frame === 11) {
+      const craterAt = STARFALL_WARN_T + sf.ticks * STARFALL_TICK_T + 0.3;
+      ctx.globalAlpha = Math.max(0, 1 - (age - craterAt) / 0.15);
+    }
+    if (starfallFramesImg.complete && starfallFramesImg.naturalWidth > 0) {
+      ctx.drawImage(
+        starfallFramesImg,
+        (frame % 4) * STARFALL_CELL, Math.floor(frame / 4) * STARFALL_CELL,
+        STARFALL_CELL, STARFALL_CELL,
+        sf.x - dw / 2, sf.y - dw * 0.56, dw, dw,
+      );
+    } else if (age >= STARFALL_WARN_T) {
+      // Art still loading: plain violet blast disc so ticks still read.
+      const g = ctx.createRadialGradient(sf.x, sf.y, 2, sf.x, sf.y, sf.width / 2);
+      g.addColorStop(0, "#ede9fe");
+      g.addColorStop(0.45, "rgba(167,139,250,0.8)");
       g.addColorStop(1, "rgba(124,58,237,0)");
       ctx.fillStyle = g;
       ctx.beginPath();
-      ctx.arc(sx, sy, 13, 0, Math.PI * 2);
+      ctx.arc(sf.x, sf.y, sf.width / 2, 0, Math.PI * 2);
       ctx.fill();
     }
     ctx.restore();
   }
-  if (e.ultAnim && e.ultAnim.cls !== "mage" && ultFramesImg.complete && ultFramesImg.naturalWidth > 0) {
+  if (e.ultAnim && ultFramesImg.complete && ultFramesImg.naturalWidth > 0) {
     const anim = e.ultAnim;
     const age = e.time - anim.start;
     const frame = Math.min(7, Math.max(0, Math.floor(age / ULT_FRAME_T)));
@@ -4316,6 +4507,7 @@ export function App() {
       return next;
     });
   }, []);
+
 
   const cls = CLASSES[save.selectedClass];
   const maxChapter = save.clearedChapter + 1;
@@ -5452,7 +5644,7 @@ export function App() {
             <ul className="list-disc pl-5">
               <li><b>弓箭手</b>：箭雨（冷卻 12 秒，手動，怪物密集區持續降箭）；獵手標記（冷卻 16 秒，手動，標記前 6 段受傷 +50%、死亡爆炸）；大招暴風箭（冷卻 26 秒，腳下聚風、暴風向上全貫穿到畫面外，不論中間有幾條龍，整條直線上的龍段全部命中，點按鈕釋放）。</li>
               <li><b>槍手</b>：基礎單一手槍；手榴彈（冷卻 10 秒，手動，扔向怪物最密集處，單發範圍高傷害）；閃光彈（冷卻 18 秒，手動，範圍暈眩停住 2.5 秒）；狙擊槍（冷卻 9 秒，自動，單一直線高傷害但很細）；大招飛行機器人（冷卻 34 秒，召喚兩台持續機槍掃射約 12 秒，砲彈命中小範圍濺射、濺射與直擊同傷）。</li>
-              <li><b>女法師</b>：普攻魔法彈；隕石術（冷卻 12 秒，手動，怪物密集區持續降下火球隕石）；冰霜新星（冷卻 16 秒，手動，範圍傷害＋減速 50% 持續 3 秒阻擋推進）；閃電鏈（冷卻 9 秒，自動，連鎖跳向附近 6 段、傷害逐跳衰減）；大招星辰墜落（冷卻 30 秒，轟擊正前方一整條寬幅範圍）。</li>
+              <li><b>女法師</b>：普攻魔法彈；隕石術（冷卻 12 秒，手動，怪物密集處法陣預警後一顆大隕石墜落，範圍單發高傷害約 6 倍攻擊，強化加傷害與爆炸範圍）；冰霜新星（冷卻 16 秒，手動，範圍傷害＋減速 50% 持續 3 秒阻擋推進）；閃電鏈（冷卻 9 秒，自動，連鎖跳向附近 6 段、傷害逐跳衰減）；大招星辰殞落（冷卻 50 秒，怪物密集處法陣預警後約 1/3 螢幕星辰轟炸，8 段多段傷害、每段約 2.1 倍攻擊合計約 16.8 倍；強化加段數與範圍、冷卻天賦可縮短）。</li>
               <li><b>修仙劍客</b>：基礎飛劍，抽到「飛劍強化」一次就變寬幅劍氣、每發橫掃 3 段（主目標全傷、另外兩段 15%→22%→30%），強化越多次橫幅越寬、第三次進化大劍氣，多重一樣分裂成多道劍氣（後期彈跳上限 3 次衰減／加傷害保留，唯一基礎進化）；萬劍訣（冷卻 12 秒，手動，天上持續降下大量飛劍）；御劍劍陣（冷卻 17 秒，手動，3~6 把飛劍結陣飛入戰場不規則斜向移動、碰牆反彈、碰牆第 3 次消散，每把劍碰到龍段各自斬擊扣血跳字、同一段被多把劍碰到就多次扣血，強化加劍數／範圍／速度／傷害但反彈次數不變，不圍繞主角）；大招天劍（冷卻 26 秒，腳下聚劍意、天劍向上全貫穿到畫面外，不論中間有幾條龍，整條直線上的龍段全部命中，高傷害）。</li>
             </ul>
           </section>
