@@ -1,10 +1,29 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
+  ARROW_RAIN_CD_BASE,
+  ARROW_RAIN_DUR0,
+  ARROW_RAIN_DUR_PER_LV,
+  ARROW_RAIN_MIN_S,
+  ARROW_RAIN_RAD0,
+  ARROW_RAIN_RAD_PER_LV,
+  ARROW_RAIN_TICK_MUL,
   BASE_ATTACK_MAX,
   BOUNCE_DECAY,
   BOUNCE_MAX,
   CLASSES,
+  DEMON_ARROW_BONUS_CAP_MUL,
+  DEMON_ARROW_CHASE_MAX,
+  DEMON_ARROW_DMG_MUL,
+  DEMON_ARROW_PCT,
+  DEMON_ARROW_PCT_PER_LV,
+  DEMON_ARROW_SHOTS,
   EXTRA_HIT_CAP,
+  SWORD_ARRAY_BOUNCE_MAX,
+  SWORD_ARRAY_DMG_MUL,
+  SWORD_ARRAY_SPLIT_COUNT,
+  DRAGON_SPEED_MUL,
+  ULT_COLUMN_MUL,
+  layerMul,
   applyTalent,
   baseAttackCost,
   baseAttackMultiplier,
@@ -18,6 +37,7 @@ import {
   petCoinReward,
   petCoinsForClearedChapters,
   petInvestmentTotal,
+  petHpMul,
   petLevelRefund,
   petPower,
   petStage,
@@ -33,6 +53,8 @@ import {
 // Art/audio live in src/assets/*.ts as base64 data URLs, one file per
 // asset, loaded with dynamic import() below so the bundler splits each
 // into its own chunk (every repo file stays under 800KB for GitHub push).
+// The 1.9MB battle BGM is split across battle-bgm-1..4.ts base64
+// fragments and reassembled into one data URL when all chunks arrive.
 
 // ------------------------------------------------------------------- save
 interface SaveData {
@@ -144,14 +166,6 @@ const SHEETS: Record<ClassId, { cellW: number; cellH: number; frames: number; or
   // component-isolated so staff/effects never bleed into neighbours).
   mage: { cellW: 264, cellH: 242, frames: 18, originX: 0.44 },
 };
-// Images start empty and fill in as their chunks arrive; every draw site
-// already guards on complete/naturalWidth, so a late chunk just pops in.
-const sheetImgs: Record<ClassId, HTMLImageElement> = {
-  archer: new Image(),
-  gunner: new Image(),
-  swordsman: new Image(),
-  mage: new Image(),
-};
 /** Front-facing portraits for the class-select screen, cut from the
  *  user's four-class sheet (text + ground shadow removed, equal height).
  *  Filled in as their chunks arrive; notify React so the home screen
@@ -171,12 +185,15 @@ function notifyArtArrived() {
 }
 let gunnerShotUrl = "";
 let gatlingLoopUrl = "";
+let battleBgmUrl = "";
 let swordsmanSlashUrl = "";
 let petsUrl = "";
 let petsUltUrl = "";
 let fireDragonUltUrl = "";
 let rockGiantUrl = "";
 let guineaPigUrl = "";
+// Images start empty and fill in as their chunks arrive; every draw site
+// already guards on complete/naturalWidth, so a late chunk just pops in.
 function loadAsset(chunk: Promise<{ default: string }>, apply: (url: string) => void) {
   void chunk.then((m) => apply(m.default)).catch(() => undefined);
 }
@@ -191,6 +208,12 @@ function loadPortrait(id: ClassId, chunk: Promise<{ default: string }>) {
     notifyArtArrived();
   });
 }
+const sheetImgs: Record<ClassId, HTMLImageElement> = {
+  archer: new Image(),
+  gunner: new Image(),
+  swordsman: new Image(),
+  mage: new Image(),
+};
 // Literal specifiers only: the bundler needs them static to split chunks.
 loadSheet("archer", import("./assets/archer"));
 loadSheet("gunner", import("./assets/gunner"));
@@ -209,6 +232,18 @@ loadAsset(import("./assets/gatling-loop"), (url) => {
 loadAsset(import("./assets/swordsman-slash"), (url) => {
   swordsmanSlashUrl = url;
 });
+// Battle BGM (1.9MB MP3): four base64 fragment chunks, joined in order
+// into a single data URL. Until they arrive syncBgmAudio just waits.
+void Promise.all([
+  import("./assets/battle-bgm-1"),
+  import("./assets/battle-bgm-2"),
+  import("./assets/battle-bgm-3"),
+  import("./assets/battle-bgm-4"),
+])
+  .then((parts) => {
+    battleBgmUrl = "data:audio/mpeg;base64," + parts.map((p) => p.default).join("");
+  })
+  .catch(() => undefined);
 const arrowImg = new Image();
 loadAsset(import("./assets/arrow"), (url) => {
   arrowImg.src = url;
@@ -303,6 +338,15 @@ const GATLING_DISP_H = 152;
 const GATLING_MUZZLE_Y = GATLING_BASE_Y - GATLING_DISP_H + 39; // barrel tip
 const ROBOT_CELL_W = 148;
 const ROBOT_CELL_H = 118;
+// Flying robots (gunner ult): TWO drones, each volley fires THREE
+// shots at the same cadence — a basic shell from the left barrel, a
+// basic shell from the right barrel and a laser down the middle —
+// so one volley is 6 projectiles (4 shells + 2 lasers). The laser
+// deals 3x a shell and pierces without limit (steel included).
+const ROBOT_VOLLEY_T = 0.16; // seconds between volleys (unchanged)
+const ROBOT_SHELL_DMG_MUL = 0.42; // per shell, x basic damage
+const ROBOT_LASER_DMG_MUL = 3; // laser damage, x one shell
+const ROBOT_BARREL_OFFSET = 16; // left/right shell barrels, px off centre
 
 // Pet atlas cut from the user's 6x6 sheet (columns in PET_IDS order:
 // 小火龍/雷鳥/花精靈/石像鬼/小機器人/貓頭鷹), white background keyed to
@@ -580,6 +624,29 @@ function pathPos(s: number): { x: number; y: number; angle: number } {
   return { x: p.x, y: p.y, angle: Math.atan2(ahead.y - behind.y, ahead.x - behind.x) };
 }
 
+/** Front-priority zone (2027-01-01, user's circled screenshot): the
+ *  fourth horizontal lane (y=328, the lower-half S the dragon head
+ *  had just entered) and everything ahead of it toward the defence
+ *  line. While any enemy is in this zone, EVERY auto-locking skill
+ *  and pet targets this zone first instead of the denser cluster
+ *  behind — the leaked head was only being scratched by basic
+ *  attack while skills kept blasting the back rows. While enemies
+ *  are still in the upper lanes, targeting stays densest-first as
+ *  before. Derived from the path geometry (first point of the turn
+ *  into the y=328 lane, s ~= 1269 of PATH_LEN ~= 2295) so a path
+ *  tweak cannot silently move the line. */
+const FRONT_PRIORITY_S = (() => {
+  for (const seg of PATH_SEGS) {
+    if (seg.x1 > 300 && seg.y1 >= 316) return seg.start;
+  }
+  return PATH_LEN * 0.55;
+})();
+/** AoE centres in the front zone may sit at most this far (path
+ *  units, ~2 segments) behind the frontmost enemy, so the blast
+ *  always covers the head instead of centring on a denser cluster
+ *  further back inside the zone and letting the head leak. */
+const FRONT_CENTRE_BACK = 66;
+
 // ----------------------------------------------------------------- engine
 type SegKind = "normal" | "steel" | "demon" | "swift" | "chest" | "splitter" | "priest" | "elite" | "curse";
 interface Segment {
@@ -637,14 +704,23 @@ interface Projectile {
   gatling?: boolean;
   /** 獵魔箭 homing arrow: steers straight at its locked segment and
    *  collides with that segment only — it flies past (ignores) every
-   *  segment in front, steel included. Retargets if the lock dies. */
+   *  segment in front, steel included. Retargets if the lock dies to
+   *  other damage; if the volley itself kills the lock, the round
+   *  refreshes into a chase volley instead (see demonVolley). */
   demonArrow?: boolean;
   targetId?: number;
+  /** Which 獵魔箭 round this arrow belongs to, so a kill is credited
+   *  to the right round for the chase refresh. */
+  demonVolley?: number;
   /** 獵魔箭 bonus: fraction of the target's max HP dealt as true
    *  damage on hit (half that fraction splashes to each neighbour's
    *  own max HP). Only this bonus splashes — the arrow body itself
    *  stays single-target. Frozen at cast. */
   demonPct?: number;
+  /** Per-arrow cap on that % bonus (DEMON_ARROW_BONUS_CAP_MUL x
+   *  attack at cast; neighbours cap at half), so % damage alone
+   *  cannot melt a thick demon/elite. Frozen at cast. */
+  demonCap?: number;
   /** Index within the simultaneous strike, for staggering floaters. */
   demonIdx?: number;
   hitRadius?: number;
@@ -652,8 +728,8 @@ interface Projectile {
    *  the target take the same damage (small AoE, single-hit damage
    *  unchanged) — the ult was all tickle spread over 12s. */
   splashRadius?: number;
-  /** Flying-robot piercing laser: own draw, passes through every
-   *  segment on its line (steel still stops it). */
+  /** Flying-robot laser: own draw, infinite pierce — passes through
+   *  every segment on its line, steel included (never stopped). */
   laser?: boolean;
   pierce: number; bounce: number; hit: Set<number>; dead: boolean;
   dmgMul: number;
@@ -667,7 +743,8 @@ interface Grenade {
   x: number; y: number; tx: number; ty: number; radius: number;
   start: number; hitDone: boolean;
 }
-/** Mage 隕石術： one big meteor telegraphed on the densest spot; the
+/** Mage 隕石術： one big meteor telegraphed on the densest spot
+ *  (front-zone override in densestPoint); the
  *  whole damage lands in a single blast on the impact frame. */
 interface Meteor {
   x: number; y: number; radius: number;
@@ -694,7 +771,8 @@ interface Fireball { x: number; y: number; state: "warn" | "fall"; at: number; c
  *  carrier only makes the orb fall — nothing is gained or lost until
  *  the hero actually touches it (or it hits the ground and is gone). */
 interface FallingOrb { x: number; y: number; vy: number; value: number }
-/** Gunner 格林機關槍： a turret planted at the densest column,
+/** Gunner 格林機關槍： a turret planted at the densest column
+ *  (front-zone column override at cast),
  *  spinning up (frames 1-2) then firing programmatic tracer bullets
  *  straight up a 3-5-segment-wide lane for its whole duration —
  *  every bullet flies, hits and floats its own number. */
@@ -713,7 +791,8 @@ interface UltAnim {
   cls: "archer" | "swordsman"; x: number; width: number; dmg: number;
   start: number; hitDone: boolean;
 }
-/** Mage 星辰殞落： a ~1/3-screen bombardment zone on the densest spot.
+/** Mage 星辰殞落： a ~1/3-screen bombardment zone on the densest
+ *  spot (front-zone override in densestPoint).
  *  Frames 1-3 warn, frames 4-9 loop while ticks land (each tick hits
  *  every segment in the ellipse and floats its own number), then the
  *  crater frames play out. dmg is per tick, frozen at cast time. */
@@ -725,6 +804,25 @@ interface Starfall {
 interface ChainFx { pts: Array<{ x: number; y: number }>; until: number; color?: string }
 /** Expanding ring visual for pet area attacks. */
 interface PetFx { x: number; y: number; r: number; color: string; until: number }
+
+/** One 御劍劍陣 formation. split=false is the mother array flying at
+ *  the first enemy; on contact it is replaced by
+ *  SWORD_ARRAY_SPLIT_COUNT split=true sub-arrays, each roaming fast
+ *  and dissipating after its own SWORD_ARRAY_BOUNCE_MAX-th rebound. */
+interface SwordArray {
+  id: number;
+  x: number; y: number; vx: number; vy: number; angle: number;
+  /** Completed wall rebounds (sub-arrays only; a corner contact is
+   *  one rebound event, not two). */
+  wallHits: number;
+  split: boolean;
+  /** Cast time, for the mother array's no-enemy safety timeout. */
+  bornAt: number;
+  /** Set when a sub-array completes its last rebound: it flies a
+   *  short grace distance so the rebound is seen, then dissipates
+   *  at this time. 0 = not dissipating. */
+  dissipateAt: number;
+}
 
 interface Engine {
   cls: ClassId;
@@ -759,21 +857,32 @@ interface Engine {
   gatling: Gatling | null;
   /** 獵魔箭演出 in progress: arrows are summoned one by one at the
    *  hero, dive into the vortex, then reappear beside the locked
-   *  target and strike all at once. dmgMul/pct frozen at cast;
-   *  x/y anchor the strike frames on the target. */
+   *  target and strike all at once. dmgMul/pct/cap frozen at cast;
+   *  x/y anchor the strike frames on the target. chain counts chase
+   *  rounds (0 = the cast off cooldown, 1..DEMON_ARROW_CHASE_MAX =
+   *  refresh after a kill); killed marks that this round's arrows
+   *  killed their lock, which refreshes the skill into another full
+   *  round instead of starting the cooldown — unless the chase cap
+   *  is already reached, in which case the cooldown starts anyway. */
   demonArrow: {
     phase: "summon" | "portal" | "strike";
-    start: number; shots: number; dmgMul: number; pct: number;
+    start: number; shots: number; dmgMul: number; pct: number; cap: number;
     targetId: number; x: number; y: number;
+    volleyId: number; chain: number; killed: boolean;
   } | null;
+  /** Chase round waiting for a target: 0 = none, otherwise the chain
+   *  index of the refreshed round to cast as soon as a segment is on
+   *  the field (the kill refreshed it, so no cooldown is running). */
+  demonChasePending: number;
+  demonVolleySeq: number;
   chainFx: ChainFx[];
   grenades: Grenade[];
   meteors: Meteor[];
   robotsUntil: number;
   robotsStart: number;
   robotFireAt: number;
-  /** Robot volley counter: every 3rd volley each robot also fires a
-   *  piercing laser (2.5x its normal bullet). Reset per cast. */
+  /** Robot volley counter (lasers fire every volley now; the counter
+   *  only throttles the laser sound). Reset per cast. */
   robotShotCount: number;
   speedMul: number;
   demonStage: boolean;
@@ -793,13 +902,13 @@ interface Engine {
   skill3ReadyAt: number;
   nextId: number;
   burstUntil: number;
-  /** 御劍劍陣： a formation of flying swords thrown toward the
-   *  densest cluster, roaming the whole field diagonally and bouncing
-   *  off walls irregularly; it dissipates on the fourth wall contact.
-   *  Never orbits the hero. */
-  swordArray: { x: number; y: number; vx: number; vy: number; angle: number; wallHits: number } | null;
-  /** Per-(sword, segment) next-hit time, key = swordIndex*1e6 + seg.id:
-   *  each sword that touches a segment damages it separately. */
+  /** 御劍劍陣 formations in flight: at most one mother array seeking
+   *  the first enemy per cast, then its three split sub-arrays
+   *  roaming the field. Never orbits the hero. */
+  swordArrays: SwordArray[];
+  /** Per-(array, sword, segment) next-hit time, key =
+   *  (arrayId*16 + swordIndex)*1e6 + seg.id: each sword of each
+   *  sub-array that touches a segment damages it separately. */
   swordArrayHitAt: Map<number, number>;
   /** Volley counter for per-class qualitative talents. */
   volleyCount: number;
@@ -847,7 +956,14 @@ interface Engine {
    *  while middle kills keep the gap open. */
   retreatDisarmed: Set<number>;
   shake: number;
+  /** Per-source SFX throttle timestamps — independent channels so
+   *  sounds overlap instead of starving each other (the gatling
+   *  barrage used to reset the shared timer and silence the basic
+   *  attack). Basic attack / robots / pet each own one; the gatling
+   *  roar is its own looped channel and touches none of these. */
   lastShotSound: number;
+  lastRobotSound: number;
+  lastPetSound: number;
 }
 
 /** Growth-feel numbers: 950 -> "950", 5700 -> "5.7K", 1.2e6 -> "1.2M". */
@@ -890,7 +1006,9 @@ function createEngine(
     // (All-demon at 2.2x HP was simply unbeatable in this version.)
     if (demonStage && kind !== "steel" && i % 4 === 2) kind = "demon";
     kinds.push(kind);
-    let hp = segmentHp(chapter, i, total);
+    // Equipped pet level raises every segment's HP on top of the
+    // current curve (petHpMul: Lv.18 -> x3.6, Lv.30 -> x6).
+    let hp = segmentHp(chapter, i, total, pet?.lv ?? 0);
     if (kind === "steel") hp = Math.round(hp * 0.55);
     // Special-stage demons are only 1.5x HP (formal-chapter demons
     // stay 2.2x): total chain HP ~+12% over the same chapter.
@@ -979,7 +1097,7 @@ function createEngine(
     ultAnim: null, starfall: null, heroX: W / 2, heroTargetX: W / 2, time: 0, fireTimer: 0.4,
     fireAnim: 0, kills: 0, total, battleLv: 1, killsIntoLv: 0, pendingLevels: 0,
     runBonus: 0, demonPenalty: 0, stunUntil: 0, skill2ReadyAt: 0, ultReadyAt: 0,
-    extraReadyAt: 0, gatling: null, demonArrow: null, chainFx: [], grenades: [], meteors: [], robotsUntil: 0, robotsStart: 0, robotFireAt: 0, robotShotCount: 0,
+    extraReadyAt: 0, gatling: null, demonArrow: null, demonChasePending: 0, demonVolleySeq: 0, chainFx: [], grenades: [], meteors: [], robotsUntil: 0, robotsStart: 0, robotFireAt: 0, robotShotCount: 0,
     speedMul: 1, demonStage, phaseIdx: -1, phaseName: "", phaseDesc: "",
     phaseKillsStart: 0, banner: "", bannerUntil: 0, combo: 0, comboUntil: 0,
     bestCombo: 0,
@@ -987,9 +1105,10 @@ function createEngine(
       + (pet?.id === "gargoyle" || pet?.id === "rockGiant" ? 1 : 0),
     rageUntil: 0,
     catchBuffUntil: 0, bonusStars: 0, skill3ReadyAt: 0, nextId: total,
-    burstUntil: 0, swordArray: null, swordArrayHitAt: new Map(),
+    burstUntil: 0, swordArrays: [], swordArrayHitAt: new Map(),
     volleyCount: 0, curseHasteUntil: 0, refundUsed: 0, refundResetAt: 0,
-    over: null, dmgStats: freshDamageStats(), shake: 0, lastShotSound: 0,
+    over: null, dmgStats: freshDamageStats(), shake: 0,
+    lastShotSound: 0, lastRobotSound: 0, lastPetSound: 0,
     retreatDisarmed: new Set(),
     pet, petTimer: 1.2, petAuxTimer: 5, petFace: -1, petRock: null,
     petFx: [], petSkillCount: 0, petUltTimer: 10, petUltUntil: 0, petLaser: null,
@@ -1283,6 +1402,57 @@ function syncGatlingAudio(e: Engine | null, blocked: boolean, muted: boolean) {
   }
 }
 
+// 戰鬥背景音樂：真實錄製的管弦樂曲（不是程式合成）。
+// "Epic Boss Battle" by Juhani Junkala (SubspaceAudio), CC0,
+// free with no login from OpenGameArt:
+// https://opengameart.org/content/boss-battle-music
+// The source WAV is a seamlessly looping 2:03 track; battle-bgm.mp3
+// is that recording transcoded to 128k MP3 and turned down ~9 dB
+// (to about -16 LUFS) so battle SFX stay on top of it. It plays on
+// its own channel and never ducks or replaces any sound effect.
+let bgmAudio: HTMLAudioElement | null = null;
+let bgmVolume = 0;
+/** Keep the battle BGM on the fight: starts when a battle runs,
+ *  drops to a background level while paused / picking talents,
+ *  and stops (rewound) on mute, battle end or leaving to home.
+ *  Volume eases toward the target each frame instead of jumping. */
+function syncBgmAudio(active: boolean, blocked: boolean, muted: boolean) {
+  const target = !active || muted ? 0 : blocked ? 0.16 : 0.42;
+  try {
+    if (target > 0 && !bgmAudio && battleBgmUrl) {
+      bgmAudio = new Audio(battleBgmUrl);
+      bgmAudio.loop = true;
+      bgmAudio.preload = "auto";
+      bgmAudio.volume = 0;
+    }
+    if (!bgmAudio) return;
+    bgmVolume += (target - bgmVolume) * 0.06;
+    if (Math.abs(target - bgmVolume) < 0.005) bgmVolume = target;
+    bgmAudio.volume = Math.max(0, Math.min(1, bgmVolume));
+    if (target > 0) {
+      if (bgmAudio.paused) void bgmAudio.play().catch(() => undefined);
+    } else if (bgmVolume <= 0.001 && !bgmAudio.paused) {
+      bgmAudio.pause();
+      bgmAudio.currentTime = 0;
+    }
+  } catch {
+    // Audio is decoration; never break the game for it.
+  }
+}
+/** Hard stop for leaving the battle screen (the frame loop that
+ *  eases the volume no longer runs there). */
+function stopBgmAudio() {
+  bgmVolume = 0;
+  if (!bgmAudio) return;
+  try {
+    bgmAudio.pause();
+    bgmAudio.currentTime = 0;
+    bgmAudio.volume = 0;
+  } catch {
+    // Audio is decoration; never break the game for it.
+  }
+}
+
 // ------------------------------------------------------------- battle step
 function addFloater(e: Engine, x: number, y: number, text: string, color: string, big = false) {
   if (e.floaters.length > 42) e.floaters.shift();
@@ -1376,8 +1546,10 @@ function damageSegment(
     hitPos?: { x: number; y: number };
     /** True damage （獵魔箭 % max-HP bonus): the number lands exactly
      *  as given — no skill multiplier, steel reduction, mark amp or
-     *  crit — so 6% of max HP is really 6%. Priest shield still
-     *  absorbs first. Credited wholly to its source row. */
+     *  crit — so the stated % of max HP is really that % (subject
+     *  to the per-arrow attack-multiple cap applied by the caller).
+     *  Priest shield still absorbs first. Credited wholly to its
+     *  source row. */
     raw?: boolean;
     floaterColor?: string;
   } = {},
@@ -1571,21 +1743,95 @@ function damageSegment(
   if (e.kills >= e.total) e.over = "win";
 }
 
-function densestPoint(e: Engine): { x: number; y: number } | null {
-  const alive = e.segments.filter((s) => s.alive && s.s > 0 && s.s < PATH_LEN);
-  if (alive.length === 0) return null;
+/** Segments already inside the front-priority zone (see
+ *  FRONT_PRIORITY_S). Empty while the dragon is still in the upper
+ *  lanes — auto-locking then keeps its old densest-first rules. */
+function frontZoneSegs(e: Engine): Segment[] {
+  return e.segments.filter(
+    (seg) => seg.alive && seg.s >= FRONT_PRIORITY_S && seg.s < PATH_LEN,
+  );
+}
+
+/** The segment furthest along the path (closest to the defence
+ *  line), by s rather than array order — splitter children are
+ *  appended out of order, so array order is not always front-first. */
+function frontmostSeg(segs: Segment[]): Segment | null {
+  let best: Segment | null = null;
+  for (const seg of segs) {
+    if (!best || seg.s > best.s) best = seg;
+  }
+  return best;
+}
+
+/** Densest centre segment among `centres`, counting neighbours in
+ *  `alive` within `window` path units. Ties keep the earliest
+ *  centre in array order (front-first for the main chain). */
+function densestCentre(
+  centres: Segment[], alive: Segment[], window = 190,
+): Segment | null {
   let best: Segment | null = null;
   let bestCount = -1;
-  for (const seg of alive) {
+  for (const seg of centres) {
     let count = 0;
     for (const other of alive) {
-      if (Math.abs(other.s - seg.s) < 190) count += 1;
+      if (Math.abs(other.s - seg.s) < window) count += 1;
     }
     if (count > bestCount) {
       bestCount = count;
       best = seg;
     }
   }
+  return best;
+}
+
+/** Next chain-lightning jump target within 175px of `pos`:
+ *  front-zone segments first while any are in range (so the chain
+ *  does not jump back up into the dense upper lanes), otherwise
+ *  the nearest unhit segment as before. Shared by the mage's
+ *  閃電鏈 and the thunder bird pet. */
+function chainNext(
+  e: Engine, pos: { x: number; y: number }, hitIds: Set<number>,
+): Segment | null {
+  let next: Segment | null = null;
+  let nd = 175;
+  let nextFront: Segment | null = null;
+  let ndFront = 175;
+  for (const seg of e.segments) {
+    if (!seg.alive || seg.s <= 0 || seg.s >= PATH_LEN || hitIds.has(seg.id)) continue;
+    const sp = pathPos(seg.s);
+    const d = Math.hypot(sp.x - pos.x, sp.y - pos.y);
+    if (d < nd) { nd = d; next = seg; }
+    if (seg.s >= FRONT_PRIORITY_S && d < ndFront) { ndFront = d; nextFront = seg; }
+  }
+  return nextFront ?? next;
+}
+
+/** Densest spot on the path. With minS > 0 the centre must be a
+ *  segment already that deep into the field (arrow rain uses this
+ *  so it stops camping the spawn entrance and pinning the dragon
+ *  there; same s > 320 rule pet targeting already used). Falls back
+ *  to the whole field when nothing is that deep yet. Density still
+ *  counts every on-field neighbour, so a deep centre next to the
+ *  entrance cluster can still splash it.
+ *  Front-priority override: once any enemy reaches the circled
+ *  lower-half lane (FRONT_PRIORITY_S), the centre must sit within
+ *  FRONT_CENTRE_BACK behind the frontmost enemy — every AoE skill
+ *  using this (箭雨/萬劍訣/手榴彈/隕石術/星辰殞落/閃光彈/
+ *  冰霜新星/御劍劍陣母陣） then blasts the front line, head
+ *  included, instead of the denser back rows. */
+function densestPoint(e: Engine, minS = 0): { x: number; y: number } | null {
+  const alive = e.segments.filter((s) => s.alive && s.s > 0 && s.s < PATH_LEN);
+  if (alive.length === 0) return null;
+  const front = frontZoneSegs(e);
+  let centres: Segment[];
+  if (front.length > 0) {
+    const frontmostS = frontmostSeg(front)?.s ?? FRONT_PRIORITY_S;
+    centres = front.filter((s) => s.s >= frontmostS - FRONT_CENTRE_BACK);
+  } else {
+    const deep = alive.filter((s) => s.s > minS);
+    centres = deep.length > 0 ? deep : alive;
+  }
+  const best = densestCentre(centres, alive);
   return best ? pathPos(best.s) : null;
 }
 
@@ -1627,21 +1873,30 @@ function castSkill2(e: Engine, muted: boolean) {
     if (!muted) beep(880, 0.5, "sawtooth", 0.05, 110); // falling whistle
     return;
   }
-  const pt = densestPoint(e);
+  // Archer 箭雨 (nerfed, see ARROW_RAIN_* in game.ts): smaller /
+  // shorter zone, longer cooldown with gentler CD layers, ONE zone
+  // at a time (recast replaces the old zone instead of overlapping
+  // ticks stacking), and targeting prefers the densest cluster
+  // already deep in the field so it no longer camps the entrance.
+  // Swordsman 萬劍訣 keeps its original zone numbers.
+  const isRain = e.cls === "archer";
+  const pt = densestPoint(e, isRain ? ARROW_RAIN_MIN_S : 0);
   if (!pt) return;
   const areaLv = e.build.skill2AreaLv;
+  if (isRain) e.zones = e.zones.filter((z) => z.source !== "skill2");
   e.zones.push({
     kind: e.cls, x: pt.x, y: pt.y, source: "skill2",
-    radius: 88 + areaLv * 15,
+    radius: isRain ? ARROW_RAIN_RAD0 + areaLv * ARROW_RAIN_RAD_PER_LV : 88 + areaLv * 15,
     start: e.time,
-    until: e.time + 3 + areaLv * 0.7,
+    until: e.time + (isRain ? ARROW_RAIN_DUR0 + areaLv * ARROW_RAIN_DUR_PER_LV : 3 + areaLv * 0.7),
     tickAt: e.time,
     drops: [],
     // Backdated so the first step spawns an opening volley at staggered
     // heights instead of the zone starting empty.
     dropAt: e.time - 0.3,
   });
-  e.skill2ReadyAt = e.time + cls.skill2.cooldown * Math.pow(0.82, e.build.skill2CdLv);
+  e.skill2ReadyAt = e.time + cls.skill2.cooldown
+    * Math.pow(isRain ? ARROW_RAIN_CD_BASE : 0.82, e.build.skill2CdLv);
   e.dmgStats.skill2.casts += 1;
   addFloater(e, pt.x, pt.y - 52, cls.skill2.name, cls.color, true);
   if (!muted) beep(660, 0.22, "sawtooth", 0.06, 90);
@@ -1681,7 +1936,7 @@ function castUlt(e: Engine, muted: boolean): boolean {
       x: Math.max(half, Math.min(W - half, pt.x)),
       y: Math.max(half, Math.min(H - 60 - half, pt.y)),
       width,
-      dmg: currentAttack(e) * STARFALL_TICK_MUL * Math.pow(1.7, e.build.ultDmgLv),
+      dmg: currentAttack(e) * STARFALL_TICK_MUL * layerMul("ult", e.build.ultDmgLv),
       ticks: STARFALL_BASE_TICKS + e.build.ultWidthLv,
       ticksDone: 0,
       start: e.time,
@@ -1692,10 +1947,10 @@ function castUlt(e: Engine, muted: boolean): boolean {
     if (!muted) beep(1046, 0.55, "sawtooth", 0.05, 156); // falling stars whistle
     return true;
   }
-  const baseWidth = e.cls === "swordsman" ? 110 : 100;
+  const baseWidth = e.cls === "swordsman" ? 132 : 122;
   const width = baseWidth * Math.pow(1.35, e.build.ultWidthLv);
-  const baseMul = e.cls === "swordsman" ? 13 : 13.5; // archer ult buffed 12->13.5
-  const dmg = currentAttack(e) * baseMul * Math.pow(1.7, e.build.ultDmgLv);
+  const baseMul = e.cls === "swordsman" ? ULT_COLUMN_MUL.swordsman : ULT_COLUMN_MUL.archer;
+  const dmg = currentAttack(e) * baseMul * layerMul("ult", e.build.ultDmgLv);
   // Launch the 8-frame sheet animation from the cast position; it
   // charges at the hero's feet, then travels vertically upward. The
   // column damage lands in stepEngine when the pierce frame (Frame 06
@@ -1722,12 +1977,17 @@ function tryCastSkill3(e: Engine, muted: boolean): boolean {
   maybeBurstWindow(e);
   const cls = CLASSES[e.cls];
   const lv = e.build.skill3Lv;
-  const power = Math.pow(1.4, lv);
+  const power = layerMul("skill3", lv);
   e.skill3ReadyAt = e.time + cls.skill3.cooldown * Math.pow(0.85, lv);
   addFloater(e, e.heroX, HERO_Y - 130, cls.skill3.name, cls.color, true);
   if (e.cls === "archer") {
     // 獵手標記: front six segments take +50% and explode on death.
-    const front = e.segments.filter((seg) => seg.alive && seg.s > 0 && seg.s < PATH_LEN).slice(0, 6);
+    // Sorted by s (frontmost first) rather than array order, which
+    // splitter children appended at the end would break.
+    const front = e.segments
+      .filter((seg) => seg.alive && seg.s > 0 && seg.s < PATH_LEN)
+      .sort((a, b) => b.s - a.s)
+      .slice(0, 6);
     if (front.length === 0) { e.skill3ReadyAt = e.time; return false; }
     for (const seg of front) seg.markedUntil = e.time + 6 + lv * 1.5;
     e.dmgStats.skill3.casts += 1;
@@ -1735,30 +1995,37 @@ function tryCastSkill3(e: Engine, muted: boolean): boolean {
     return true;
   }
   if (e.cls === "swordsman") {
-    // 御劍劍陣: the swords form an array and are thrown toward the
-    // densest cluster of monsters (not a random diagonal), bouncing
-    // irregularly off the walls and dissipating on the fourth wall
-    // contact — it never circles the hero (that was useless until
-    // the snake reached the bottom). Enhancements add swords (3->6),
-    // array size, speed and damage; the wall limit never changes.
+    // 御劍劍陣: one mother array flies fast at the densest cluster
+    // (front line once the front zone is occupied — densestPoint);
+    // touching the first enemy splits it into three sub-arrays that
+    // race around the field, each dissipating after its own sixth
+    // rebound (stepEngine). It never circles the hero. With no enemy
+    // on the field the cast is refused and the cooldown refunded,
+    // like the other manual skills.
+    const aim = densestPoint(e);
+    if (!aim) {
+      e.skill3ReadyAt = e.time;
+      addFloater(e, e.heroX, HERO_Y - 150, "場上沒有敵人，劍陣未釋放", "#7dd3fc", true);
+      return false;
+    }
     e.dmgStats.skill3.casts += 1;
-    const { radius, speed } = swordArrayParams(e);
+    const { radius, speed } = swordArrayParams(e, false);
     const startX = Math.min(W - radius - 8, Math.max(radius + 8, e.heroX));
     const startY = HERO_Y - 130;
-    const aim = densestPoint(e);
-    const ang = aim
-      ? Math.atan2(aim.y - startY, aim.x - startX) + (Math.random() - 0.5) * 0.16
-      : -Math.PI / 2 + (Math.random() < 0.5 ? -1 : 1) * (0.55 + Math.random() * 0.5);
-    e.swordArray = {
+    const ang = Math.atan2(aim.y - startY, aim.x - startX);
+    e.swordArrays.push({
+      id: e.nextId++,
       x: startX,
       y: startY,
       vx: Math.cos(ang) * speed,
       vy: Math.sin(ang) * speed,
       angle: 0,
       wallHits: 0,
-    };
-    e.swordArrayHitAt.clear();
-    burst(e, e.swordArray.x, e.swordArray.y, "#7dd3fc", 22);
+      split: false,
+      bornAt: e.time,
+      dissipateAt: 0,
+    });
+    burst(e, startX, startY, "#7dd3fc", 22);
     if (!muted) beep(1047, 0.25, "sawtooth", 0.06, 1568);
     return true;
   }
@@ -1803,31 +2070,100 @@ function tryCastSkill3(e: Engine, muted: boolean): boolean {
   return true;
 }
 
-/** 御劍劍陣 wall contacts before it dissipates (bounces off the
- *  first three, gone on the fourth — one more bounce than before). */
-const SWORD_ARRAY_WALL_MAX = 4;
-/** 御劍劍陣 parameters by enhancement level: 3->6 swords, a wider
- *  formation, faster travel and spin. The wall-contact limit is
- *  always SWORD_ARRAY_WALL_MAX, whatever the level. Shared by cast,
- *  step and draw. */
-function swordArrayParams(e: Engine): { count: number; radius: number; spin: number; speed: number } {
+/** 御劍劍陣 parameters by enhancement level. The mother array
+ *  (split=false) is bigger and faster so it reaches the first enemy
+ *  quickly; each split sub-array carries 3->5 swords and races
+ *  diagonally (480+ px/s, up from the old single array's 275).
+ *  Split count and the per-sub-array rebound limit
+ *  (SWORD_ARRAY_SPLIT_COUNT / SWORD_ARRAY_BOUNCE_MAX in game.ts)
+ *  never change with level. Shared by cast, step and draw. */
+function swordArrayParams(
+  e: Engine, split: boolean,
+): { count: number; radius: number; spin: number; speed: number } {
   const lv = e.build.skill3Lv;
+  if (!split) {
+    return {
+      count: Math.min(6, 3 + Math.ceil(lv * 0.75)),
+      radius: 44 + lv * 4,
+      spin: 4.4 + lv * 0.4,
+      speed: 560 + lv * 30,
+    };
+  }
   return {
-    count: Math.min(6, 3 + Math.ceil(lv * 0.75)),
-    radius: 54 + lv * 5,
-    spin: 3.2 + lv * 0.4,
-    speed: 275 + lv * 28,
+    count: 3 + Math.floor(lv / 2),
+    radius: 40 + lv * 3,
+    spin: 5.2 + lv * 0.5,
+    speed: 480 + lv * 36,
   };
+}
+
+/** Split a mother array that just touched its first enemy into
+ *  SWORD_ARRAY_SPLIT_COUNT sub-arrays at the contact point. The
+ *  three headings fan out around the mother's travel direction,
+ *  then each is bent back toward the monster field (never straight
+ *  down into the hero lane or out through the nearest side wall)
+ *  and kept clearly diagonal so it keeps crossing dragon rows. */
+function splitSwordArray(e: Engine, mother: SwordArray, muted: boolean): SwordArray[] {
+  const { radius, speed } = swordArrayParams(e, true);
+  const baseAng = Math.atan2(mother.vy, mother.vx);
+  const subs: SwordArray[] = [];
+  for (let k = 0; k < SWORD_ARRAY_SPLIT_COUNT; k += 1) {
+    const offset = (k - (SWORD_ARRAY_SPLIT_COUNT - 1) / 2) * 0.85
+      + (Math.random() - 0.5) * 0.18;
+    let vx = Math.cos(baseAng + offset) * speed;
+    let vy = Math.sin(baseAng + offset) * speed;
+    // Fan back into the field: split low -> head up into the rows,
+    // split high -> head down, split near a side -> head inward.
+    if (mother.y > 400 && vy > 0) vy = -vy;
+    if (mother.y < 170 && vy < 0) vy = -vy;
+    if (mother.x < 95 && vx < 0) vx = -vx;
+    if (mother.x > W - 95 && vx > 0) vx = -vx;
+    const floor = speed * 0.38;
+    if (Math.abs(vx) < floor) vx = Math.sign(vx || (k === 0 ? -1 : 1)) * floor;
+    if (Math.abs(vy) < floor) vy = Math.sign(vy || -1) * floor;
+    const mag = Math.hypot(vx, vy) || 1;
+    subs.push({
+      id: e.nextId++,
+      x: Math.min(W - radius - 8, Math.max(radius + 8, mother.x)),
+      y: Math.min(H - radius - 8, Math.max(radius + 8, mother.y)),
+      vx: (vx / mag) * speed,
+      vy: (vy / mag) * speed,
+      angle: mother.angle + (k / SWORD_ARRAY_SPLIT_COUNT) * Math.PI * 2,
+      wallHits: 0,
+      split: true,
+      bornAt: e.time,
+      dissipateAt: 0,
+    });
+  }
+  burst(e, mother.x, mother.y, "#7dd3fc", 34);
+  burst(e, mother.x, mother.y, "#e0f2fe", 20);
+  e.shake = Math.max(e.shake, 0.12);
+  addFloater(
+    e, mother.x, mother.y - radius - 18,
+    `劍陣擴散 x${SWORD_ARRAY_SPLIT_COUNT}！`, "#7dd3fc", true,
+  );
+  if (!muted) beep(1568, 0.28, "sawtooth", 0.06, 2349);
+  return subs;
 }
 
 /** 獵魔箭 lock-on: demons first (the toughest demon on the field),
  *  otherwise the highest-HP segment overall. Effective HP counts the
- *  priest shield; ties go to the segment furthest along the path. */
+ *  priest shield; ties go to the segment furthest along the path.
+ *  Front-priority override: while any enemy is in the front zone
+ *  (FRONT_PRIORITY_S) the pool is restricted to that zone first —
+ *  demon/highest-HP priority then applies inside the zone, so the
+ *  arrows stop sniping a thick demon in the back rows while the
+ *  head leaks through the lower lanes. Applies to the cast lock,
+ *  the strike-time re-lock and in-flight retargets alike, since all
+ *  three go through here. */
 function pickDemonArrowTarget(e: Engine): Segment | null {
+  const front = frontZoneSegs(e);
+  const pool = front.length > 0
+    ? front
+    : e.segments.filter((seg) => seg.alive && seg.s > 0 && seg.s < PATH_LEN);
   let bestDemon: Segment | null = null;
   let bestAny: Segment | null = null;
-  for (const seg of e.segments) {
-    if (!seg.alive || seg.s <= 0 || seg.s >= PATH_LEN) continue;
+  for (const seg of pool) {
     const eff = seg.hp + seg.shield;
     if (!bestAny || eff > bestAny.hp + bestAny.shield
       || (eff === bestAny.hp + bestAny.shield && seg.s > bestAny.s)) {
@@ -1841,6 +2177,27 @@ function pickDemonArrowTarget(e: Engine): Segment | null {
   return bestDemon ?? bestAny;
 }
 const DEMON_ARROW_SPEED = 740;
+
+/** 獵魔箭 % max-HP splash: each immediate neighbour of the struck
+ *  segment loses half the arrow's fraction of its OWN max HP (1.5%
+ *  per arrow at base, 9% over a full 6-arrow round), capped at
+ *  half the arrow's bonus cap. Only this bonus splashes — the arrow
+ *  body stays single-target. Also used to discharge the
+ *  not-yet-landed arrows' splash when the round kills its lock
+ *  early, so the neighbours always take the full round's splash
+ *  even though the chase refresh replaces the leftover arrows. */
+function demonNeighborSplash(e: Engine, target: Segment, pct: number, idx: number, cap: number) {
+  for (const other of [...e.segments]) {
+    if (other === target || !other.alive || other.dragon !== target.dragon) continue;
+    if (Math.abs(other.index - target.index) !== 1) continue;
+    const op = pathPos(other.s);
+    burst(e, op.x, op.y, "#fb923c", 5);
+    damageSegment(e, other, Math.min(other.maxHp * pct * 0.5, cap * 0.5), {
+      raw: true, noChain: true, source: "extra", floaterColor: "#fdba74",
+      hitPos: { x: op.x, y: op.y - 30 - idx * 11 },
+    });
+  }
+}
 
 function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
   if (e.over) return;
@@ -1907,7 +2264,7 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
   // from Lv.1). Back-loaded so a weak opening survives, but late
   // feed-in keeps pace with the faster levelling / shorter cooldowns
   // instead of the dragon being eaten back and pinned at spawn.
-  const dragonSpeed = (info.speed + 1.65 * Math.max(0, e.battleLv - 2))
+  const dragonSpeed = (info.speed + 1.65 * Math.max(0, e.battleLv - 2)) * DRAGON_SPEED_MUL
     * (e.pet?.id === "gargoyle" ? 1 - petPower("gargoyle", e.pet.lv).slowPct / 100 : 1)
     * (e.phaseName === "疾風龍群" ? 1.28 : 1)
     * (e.time < e.curseHasteUntil ? 1.25 : 1)
@@ -2158,9 +2515,16 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
         (seg) => seg.id === p.targetId && seg.alive && seg.s > 0 && seg.s < PATH_LEN,
       ) ?? null;
       if (!lock) {
+        // The lock died to other damage (a kill by this volley marks
+        // the leftover arrows dead for the chase refresh instead):
+        // re-lock with the same demon-first / highest-HP rule, and
+        // the new lock becomes the round's kill target.
         lock = pickDemonArrowTarget(e);
         if (!lock) { p.dead = true; continue; }
         p.targetId = lock.id;
+        if (e.demonArrow && e.demonArrow.volleyId === p.demonVolley) {
+          e.demonArrow.targetId = lock.id;
+        }
       }
       const lp = pathPos(lock.s);
       const desired = Math.atan2(lp.y - p.y, lp.x - p.x);
@@ -2216,34 +2580,54 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
       // even when the arrow body would finish the target), as its
       // own orange floater above the body's white number. Only this
       // bonus splashes: each immediate neighbour loses half the
-      // fraction of its OWN max HP (3% per arrow, 18% over the full
-      // 6-arrow strike; the target takes 6% per arrow, 36% total,
-      // plus every arrow's full body damage). The arrow body below
-      // stays strictly single-target.
-      const pct = p.demonPct ?? 0.06;
+      // fraction of its OWN max HP (1.5% per arrow, 9% over the
+      // full 6-arrow strike; the target takes 3% per arrow, 18%
+      // total, plus every arrow's full body damage), each arrow's
+      // bonus capped at DEMON_ARROW_BONUS_CAP_MUL x attack
+      // (neighbours at half the cap). The arrow body below stays
+      // strictly single-target.
+      const pct = p.demonPct ?? DEMON_ARROW_PCT;
+      const cap = p.demonCap ?? DEMON_ARROW_BONUS_CAP_MUL * currentAttack(e);
       const idx = p.demonIdx ?? 0;
       const tp = pathPos(target.s);
       // All arrows land together: stagger each arrow's pair of
       // floaters by its index so the six body numbers and six %
       // numbers stay readable instead of stacking into one blob.
-      damageSegment(e, target, target.maxHp * pct, {
+      damageSegment(e, target, Math.min(target.maxHp * pct, cap), {
         raw: true, source: "extra", floaterColor: "#fb923c",
         hitPos: { x: tp.x + (idx - 2.5) * 16, y: tp.y - 34 - idx * 12 },
       });
-      for (const other of [...e.segments]) {
-        if (other === target || !other.alive || other.dragon !== target.dragon) continue;
-        if (Math.abs(other.index - target.index) !== 1) continue;
-        const op = pathPos(other.s);
-        burst(e, op.x, op.y, "#fb923c", 5);
-        damageSegment(e, other, other.maxHp * pct * 0.5, {
-          raw: true, noChain: true, source: "extra", floaterColor: "#fdba74",
-          hitPos: { x: op.x, y: op.y - 30 - idx * 11 },
-        });
-      }
+      demonNeighborSplash(e, target, pct, idx, cap);
       damageSegment(e, target, hitDmg, {
         skill: p.skill, source: p.source ?? "basic",
         hitPos: { x: tp.x + (idx - 2.5) * 16, y: tp.y + 8 - idx * 12 },
       });
+      // Chase refresh: this round's arrows killed their lock, so the
+      // skill refreshes into another full round (same shot count,
+      // same demon-first / highest-HP lock) once the strike演出
+      // ends, up to DEMON_ARROW_CHASE_MAX chase rounds; a round
+      // that fails to kill, or a kill on the last chase round,
+      // starts the cooldown instead. The not-yet-landed arrows are
+      // consumed by the refresh (the chase round replaces them at
+      // full count), but their % splash still discharges onto the
+      // dead lock's neighbours so the splash total never shrinks.
+      if (!target.alive && e.demonArrow && e.demonArrow.volleyId === p.demonVolley && !e.demonArrow.killed) {
+        e.demonArrow.killed = true;
+        for (const rest of e.projectiles) {
+          if (rest === p || rest.dead || !rest.demonArrow || rest.demonVolley !== p.demonVolley) continue;
+          rest.dead = true;
+          burst(e, rest.x, rest.y, "#c4b5fd", 6);
+          demonNeighborSplash(e, target, rest.demonPct ?? pct, rest.demonIdx ?? 0, rest.demonCap ?? cap);
+        }
+        addFloater(
+          e, tp.x, tp.y - 72,
+          e.demonArrow.chain < DEMON_ARROW_CHASE_MAX
+            ? "獵魔箭擊殺！追擊刷新"
+            : "獵魔箭擊殺！追擊已達上限",
+          "#f87171", true,
+        );
+        if (!muted) beep(1568, 0.18, "triangle", 0.07, 2349);
+      }
     } else {
       damageSegment(e, target, hitDmg, { skill: p.skill, source: p.source ?? "basic" });
     }
@@ -2300,9 +2684,12 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
       }
       burst(e, tp.x, tp.y, "#f87171", 6);
     }
-    if (wasSteel) {
+    if (wasSteel && !p.laser) {
       // Steel stops every projectile outright (gatling bullets too,
-      // though they deal full skill damage to it first).
+      // though they deal full skill damage to it first) — except the
+      // flying-robot laser, which pierces without limit, steel
+      // included (it still takes the steel damage reduction, so it
+      // stays exactly 3x a shell there too).
       p.dead = true;
       if (!p.skill) {
         const pos = pathPos(target.s);
@@ -2353,28 +2740,50 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
   // demons first, otherwise the highest-HP segment — and strike it
   // all at once (frames 7-12). The converging arrows ignore front-row
   // blocking and only hit their lock. Each arrow also deals true
-  // damage of 6% of the target's max HP (6 arrows = 36% total) and
-  // each neighbour loses 3% of its own max HP per arrow (18% total);
-  // only that bonus splashes. Enhancements: damage x1.5/layer and
-  // +1.5% bonus/layer; +1 arrow and cooldown -8% per up layer.
-  if (e.cls === "archer" && e.build.hasExtra && e.time >= e.extraReadyAt && !e.demonArrow) {
+  // damage of 3% of the target's max HP (6 arrows = 18% total),
+  // capped per arrow at DEMON_ARROW_BONUS_CAP_MUL x attack, and
+  // each neighbour loses 1.5% of its own max HP per arrow (9%
+  // total, capped at half); only that bonus splashes. Chase
+  // refresh: a round that kills its lock refreshes into another
+  // full round (same shot count, same demon-first / highest-HP
+  // priority), at most DEMON_ARROW_CHASE_MAX chase rounds; the
+  // cooldown starts when a round ends without the kill or the
+  // chase cap is reached, so extraReadyAt is set at round
+  // resolution below, never at cast. Enhancements: damage
+  // x1.5/layer and +0.6% bonus/layer; +1 arrow (chase rounds
+  // included) and cooldown -8% per up layer.
+  if (e.cls === "archer" && e.build.hasExtra && !e.demonArrow
+    && (e.time >= e.extraReadyAt || e.demonChasePending > 0)) {
     const first = pickDemonArrowTarget(e);
     if (first) {
       const fp = pathPos(first.s);
+      const chain = e.demonChasePending;
+      e.demonChasePending = 0;
+      e.demonVolleySeq += 1;
       e.demonArrow = {
         phase: "summon",
         start: e.time,
-        shots: 6 + e.build.extraUpLv,
-        dmgMul: 1.8 * Math.pow(1.5, e.build.extraDmgLv),
-        pct: 0.06 + 0.015 * e.build.extraDmgLv,
+        shots: DEMON_ARROW_SHOTS + e.build.extraUpLv,
+        dmgMul: DEMON_ARROW_DMG_MUL * layerMul("extra", e.build.extraDmgLv),
+        pct: DEMON_ARROW_PCT + DEMON_ARROW_PCT_PER_LV * e.build.extraDmgLv,
+        cap: DEMON_ARROW_BONUS_CAP_MUL * currentAttack(e),
         targetId: first.id,
         x: fp.x, y: fp.y,
+        volleyId: e.demonVolleySeq,
+        chain,
+        killed: false,
       };
-      e.extraReadyAt = e.time + (cls.extraSkill?.cooldown ?? 16) * Math.pow(0.92, e.build.extraUpLv);
       e.dmgStats.extra.casts += 1;
-      addFloater(e, fp.x, fp.y - 56, first.kind === "demon" ? "獵魔箭・鎖定惡魔！" : "獵魔箭・鎖定！", "#f87171", true);
+      const lockText = first.kind === "demon" ? "鎖定惡魔！" : "鎖定！";
+      addFloater(
+        e, fp.x, fp.y - 56,
+        chain > 0 ? `獵魔箭追擊 ${chain}/${DEMON_ARROW_CHASE_MAX}・${lockText}` : `獵魔箭・${lockText}`,
+        "#f87171", true,
+      );
       if (!muted) beep(1318, 0.16, "triangle", 0.06, 1975);
     }
+    // No segment on the field: hold the cast (and any refreshed
+    // chase) until one enters — no cooldown is burned waiting.
   }
   if (e.demonArrow) {
     const v = e.demonArrow;
@@ -2388,6 +2797,11 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
       // while the arrows were in the vortex.
       const lock = pickDemonArrowTarget(e);
       if (!lock) {
+        // Everything died while the arrows were in the vortex: the
+        // round never struck, so it neither chains nor starts the
+        // cooldown — a chase round stays pending for the next
+        // segment to enter, a normal cast simply retries.
+        if (v.chain > 0) e.demonChasePending = v.chain;
         e.demonArrow = null;
       } else {
         v.phase = "strike";
@@ -2413,7 +2827,9 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
             skill: true,
             demonArrow: true,
             targetId: lock.id,
+            demonVolley: v.volleyId,
             demonPct: v.pct,
+            demonCap: v.cap,
             demonIdx: i,
             hitRadius: 12,
             dmgMul: v.dmgMul,
@@ -2426,15 +2842,44 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
     } else if (v.phase === "strike") {
       const lock = e.segments.find((seg) => seg.id === v.targetId && seg.alive);
       if (lock) { const lp = pathPos(lock.s); v.x = lp.x; v.y = lp.y; }
-      if (t >= DEMON_STRIKE_T) e.demonArrow = null;
+      // Round resolution waits for the strike演出 to finish AND
+      // every arrow of the round to land or fizzle (arrows re-locked
+      // after other damage killed the original target can fly past
+      // the演出). Killed the lock and chase rounds remain: refresh
+      // into a chase round of the same shot count, cast on the next
+      // step against the next demon-first / highest-HP target — or
+      // held pending if the field is momentarily empty. No kill, or
+      // the kill landed on the last chase round
+      // (DEMON_ARROW_CHASE_MAX): only now does the cooldown start,
+      // so the skill can never chain for a whole run.
+      const arrowsOut = e.projectiles.some(
+        (p) => p.demonArrow && !p.dead && p.demonVolley === v.volleyId,
+      );
+      if (t >= DEMON_STRIKE_T && !arrowsOut) {
+        if (v.killed && v.chain < DEMON_ARROW_CHASE_MAX) {
+          e.demonChasePending = v.chain + 1;
+          e.extraReadyAt = e.time;
+        } else {
+          if (v.killed) {
+            addFloater(e, v.x, v.y - 72, "追擊上限・獵魔箭冷卻", "#fca5a5", true);
+          }
+          e.demonChasePending = 0;
+          e.extraReadyAt = e.time + (cls.extraSkill?.cooldown ?? 16) * Math.pow(0.92, e.build.extraUpLv);
+        }
+        e.demonArrow = null;
+      }
     }
   }
 
   // --- mage chain lightning (auto-cast extra skill): strikes the
-  // front segment then jumps to the nearest unhit segment within
-  // 175px, up to 6 segments, damage decaying 12% per jump.
+  // frontmost segment then jumps to the nearest unhit segment
+  // within 175px (front-zone segments first while any are in
+  // range — chainNext), up to 6 segments, damage decaying 12%
+  // per jump.
   if (e.cls === "mage" && e.build.hasExtra && e.time >= e.extraReadyAt) {
-    const front = e.segments.find((seg) => seg.alive && seg.s > 0 && seg.s < PATH_LEN);
+    const front = frontmostSeg(
+      e.segments.filter((seg) => seg.alive && seg.s > 0 && seg.s < PATH_LEN),
+    );
     if (front) {
       e.extraReadyAt = e.time + (cls.extraSkill?.cooldown ?? 7) * Math.pow(0.8, e.build.extraUpLv);
       e.dmgStats.extra.casts += 1;
@@ -2448,18 +2893,10 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
         burst(e, pos.x, pos.y, "#c4b5fd", 5);
         damageSegment(
           e, cur,
-          atk * 3.4 * Math.pow(1.5, e.build.extraDmgLv) * Math.pow(0.88, jump),
+          atk * 3.4 * layerMul("extra", e.build.extraDmgLv) * Math.pow(0.88, jump),
           { skill: true, source: "extra" },
         );
-        let next: Segment | null = null;
-        let nd = 175;
-        for (const seg of e.segments) {
-          if (!seg.alive || seg.s <= 0 || seg.s >= PATH_LEN || hitIds.has(seg.id)) continue;
-          const sp = pathPos(seg.s);
-          const d = Math.hypot(sp.x - pos.x, sp.y - pos.y);
-          if (d < nd) { nd = d; next = seg; }
-        }
-        cur = next;
+        cur = chainNext(e, pos, hitIds);
       }
       e.chainFx.push({ pts, until: e.time + 0.28 });
       const fp = pathPos(front.s);
@@ -2475,13 +2912,24 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
   // pierce one extra segment, and floats its own damage number —
   // no instant column hit. Enhancements: damage x1.5/layer;
   // duration +0.6s, width +22px and cooldown -8% per up layer.
+  // Front-priority override: while any enemy is in the front zone
+  // the column must cover the frontmost enemy (candidate columns
+  // only from front-zone segments near its x) and the turret fires
+  // immediately instead of holding for a denser back column.
   if (e.cls === "gunner" && e.build.hasExtra && e.time >= e.extraReadyAt && !e.gatling) {
     const halfWidth = 58 + e.build.extraUpLv * 11;
     const onField = e.segments.filter((seg) => seg.alive && seg.s > 0 && seg.s < PATH_LEN);
+    const front = frontZoneSegs(e);
+    const frontmost = frontmostSeg(front);
+    const candidates = frontmost
+      ? front.filter(
+        (seg) => Math.abs(pathPos(seg.s).x - pathPos(frontmost.s).x) <= halfWidth,
+      )
+      : onField;
     let bestX: number | null = null;
     let bestScore = -1;
     let bestCount = 0;
-    for (const seg of onField) {
+    for (const seg of candidates) {
       const cx = Math.max(76, Math.min(W - 76, pathPos(seg.s).x));
       let count = 0;
       let frontness = 0;
@@ -2501,7 +2949,9 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
     }
     // Hold fire until the lane is worth it (or almost nothing is
     // left), instead of burning the cooldown on a lone segment.
-    if (bestX !== null && (bestCount >= 3 || onField.length <= 6)) {
+    // Front zone active: never hold — the head is already in the
+    // lower lanes and needs the barrage now.
+    if (bestX !== null && (front.length > 0 || bestCount >= 3 || onField.length <= 6)) {
       const duration = 3.6 + e.build.extraUpLv * 0.6;
       e.gatling = {
         x: bestX,
@@ -2509,7 +2959,7 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
         fireUntil: e.time + GATLING_SPINUP_T + duration,
         nextShot: e.time + GATLING_SPINUP_T,
         halfWidth,
-        dmgMul: 0.7 * Math.pow(1.5, e.build.extraDmgLv),
+        dmgMul: 0.7 * layerMul("extra", e.build.extraDmgLv),
       };
       e.extraReadyAt = e.time + (cls.extraSkill?.cooldown ?? 12) * Math.pow(0.92, e.build.extraUpLv);
       e.dmgStats.extra.casts += 1;
@@ -2548,68 +2998,84 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
       });
       burst(e, g.x, GATLING_MUZZLE_Y - 10, "#fbbf24", 2);
       e.shake = Math.max(e.shake, 0.05);
-      // The recorded roar (syncGatlingAudio) covers the barrage;
-      // keep the basic pistol shot throttled underneath it.
-      if (!muted && e.time - e.lastShotSound > 0.1) {
-        e.lastShotSound = e.time;
-      }
+      // The recorded roar (syncGatlingAudio) is the gatling's own
+      // channel; it must not touch the basic attack's throttle —
+      // pistol shots keep sounding underneath the barrage.
     }
     // Cooldown smoke frames play out, then the turret is gone.
     if (e.time >= g.fireUntil + 0.45) e.gatling = null;
   }
 
-  // --- flying robots (gunner ult): two drones machine-gunning.
-  // Every 3rd volley each robot ALSO fires a piercing laser at its
-  // target: 2.5x the normal bullet's damage, passing through every
-  // segment on the line (steel still stops it), counted on the ult
-  // row of the damage table like the bullets.
+  // --- flying robots (gunner ult): TWO drones, same cadence as
+  // before (one volley every ROBOT_VOLLEY_T). Each robot fires
+  // THREE shots per volley: a basic shell from its left barrel, a
+  // basic shell from its right barrel and a laser down the middle
+  // — 6 projectiles per volley across both robots. The laser deals
+  // ROBOT_LASER_DMG_MUL (3x) a shell's damage and pierces without
+  // limit, steel included. All of it counts on the ult row.
   if (e.time < e.robotsUntil - 0.52 && e.time >= e.robotFireAt) {
-    e.robotFireAt = e.time + 0.16;
+    e.robotFireAt = e.time + ROBOT_VOLLEY_T;
     e.robotShotCount += 1;
-    const laserVolley = e.robotShotCount % 3 === 0;
+    // Front-priority: while any enemy is in the front zone both
+    // robots shoot the frontmost segment; otherwise each robot
+    // takes the segment nearest itself, as before.
+    const frontTarget = frontmostSeg(frontZoneSegs(e));
     for (const dir of [-1, 1]) {
       const rx = e.heroX + dir * 54;
       const ry = HERO_Y - 96 + Math.sin(e.time * 6 + dir) * 5;
-      let nearest: Segment | null = null;
-      let nd = Infinity;
-      for (const seg of e.segments) {
-        if (!seg.alive || seg.s <= 0 || seg.s >= PATH_LEN) continue;
-        const pos = pathPos(seg.s);
-        const d = Math.hypot(pos.x - rx, pos.y - ry);
-        if (d < nd) { nd = d; nearest = seg; }
+      let nearest: Segment | null = frontTarget;
+      if (!nearest) {
+        let nd = Infinity;
+        for (const seg of e.segments) {
+          if (!seg.alive || seg.s <= 0 || seg.s >= PATH_LEN) continue;
+          const pos = pathPos(seg.s);
+          const d = Math.hypot(pos.x - rx, pos.y - ry);
+          if (d < nd) { nd = d; nearest = seg; }
+        }
       }
       if (nearest) {
         const pos = pathPos(nearest.s);
         const ang = Math.atan2(pos.y - ry, pos.x - rx);
-        e.projectiles.push({
-          // Bullets leave from the muzzle the firing frames show.
-          x: rx + dir * 34, y: ry + 4,
-          vx: Math.cos(ang) * 640, vy: Math.sin(ang) * 640,
-          pierce: 0, bounce: 0, hit: new Set(), dead: false, bounced: 0, extraLeft: 0,
-          source: "ult",
-          splashRadius: 38,
-          dmgMul: 0.42 * Math.pow(1.7, e.build.ultDmgLv), // robot bullets scaled with HP raise
-        });
-        if (laserVolley) {
+        const cos = Math.cos(ang);
+        const sin = Math.sin(ang);
+        // Muzzle the firing frames show; the three barrels sit
+        // across it — left shell, centre laser, right shell — all
+        // flying parallel at the target so none of them whiffs.
+        const mx = rx + dir * 34;
+        const my = ry + 4;
+        const shellMul = ROBOT_SHELL_DMG_MUL * layerMul("ult", e.build.ultDmgLv);
+        for (const side of [-1, 1]) {
           e.projectiles.push({
-            x: rx + dir * 34, y: ry + 4,
-            vx: Math.cos(ang) * 1150, vy: Math.sin(ang) * 1150,
-            pierce: 99, bounce: 0, hit: new Set(), dead: false, bounced: 0,
-            extraLeft: 99,
+            x: mx - sin * ROBOT_BARREL_OFFSET * side,
+            y: my + cos * ROBOT_BARREL_OFFSET * side,
+            vx: cos * 640, vy: sin * 640,
+            pierce: 0, bounce: 0, hit: new Set(), dead: false, bounced: 0, extraLeft: 0,
             source: "ult",
-            laser: true,
-            hitRadius: 9,
-            // 2.5x the normal robot bullet, scaling with the same
-            // ult damage layers.
-            dmgMul: 0.42 * 2.5 * Math.pow(1.7, e.build.ultDmgLv),
+            splashRadius: 38,
+            dmgMul: shellMul, // robot shells scaled with HP raise
           });
-          burst(e, rx + dir * 34, ry + 4, "#22d3ee", 6);
         }
+        e.projectiles.push({
+          x: mx, y: my,
+          vx: cos * 1150, vy: sin * 1150,
+          // Infinite pierce: the budget never runs out and steel
+          // does not stop it (see the wasSteel exemption above).
+          pierce: Infinity, bounce: 0, hit: new Set(), dead: false, bounced: 0,
+          extraLeft: Infinity,
+          source: "ult",
+          laser: true,
+          hitRadius: 10,
+          // 3x one shell, scaling with the same ult damage layers.
+          dmgMul: shellMul * ROBOT_LASER_DMG_MUL,
+        });
+        burst(e, mx, my, "#22d3ee", 6);
       }
     }
-    if (laserVolley && !muted) beep(1568, 0.14, "sawtooth", 0.04, 2093);
-    if (!muted && e.time - e.lastShotSound > 0.2) {
-      e.lastShotSound = e.time;
+    // Lasers fire every volley; sound only every other one so the
+    // high zap does not turn into a constant screech.
+    if (e.robotShotCount % 2 === 0 && !muted) beep(1568, 0.12, "sawtooth", 0.03, 2093);
+    if (!muted && e.time - e.lastRobotSound > 0.2) {
+      e.lastRobotSound = e.time;
       beep(240, 0.05, "square", 0.03, 120);
     }
   }
@@ -2624,7 +3090,7 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
       burst(e, g.tx, g.ty, "#f59e0b", 30);
       e.shake = Math.max(e.shake, 0.22);
       if (!muted) beep(90, 0.3, "sawtooth", 0.1, 40);
-      const dmg = atk * 5.2 * Math.pow(1.65, e.build.skill2DmgLv); // buffed: grenade cast total lagged the sustained zones
+      const dmg = atk * 5.2 * layerMul("skill2", e.build.skill2DmgLv); // buffed: grenade cast total lagged the sustained zones
       for (const seg of e.segments) {
         if (!seg.alive || seg.s <= 0) continue;
         const pos = pathPos(seg.s);
@@ -2652,7 +3118,7 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
       e.shake = Math.max(e.shake, 0.3);
       if (!muted) beep(70, 0.45, "sawtooth", 0.12, 32);
       const dmg = atk * 6.0
-        * Math.pow(1.65, e.build.skill2DmgLv)
+        * layerMul("skill2", e.build.skill2DmgLv)
         * (1 + 0.22 * e.build.skill2AreaLv);
       for (const seg of [...e.segments]) {
         if (!seg.alive || seg.s <= 0) continue;
@@ -2667,21 +3133,26 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
 
   // Skill 2 / skill 3 / ult are manual buttons now (timing matters);
   // only the extra skills （獵魔箭 / 格林機關槍 / 閃電鏈） stay automatic.
-  const skillMul = Math.pow(1.65, e.build.skill2DmgLv);
   for (const zone of e.zones) {
     if (e.time < zone.until && e.time >= zone.tickAt) {
       zone.tickAt = e.time + 0.25;
-      // Sustained zone vs the one-shot grenade / meteor: 12 ticks over
-      // 3s. Archer tick buffed 0.45->0.52 (lowest attack of the zone
-      // classes, skill DPS lagged); swordsman 0.42 unchanged —
-      // targeted buffs only, no overall inflation.
-      const mul = zone.slow ? 0.3 : zone.kind === "archer" ? 0.52 : 0.42;
+      // Sustained zone ticks every 0.25s. Archer 箭雨 tick 0.52 ->
+      // ARROW_RAIN_TICK_MUL with diminishing damage layers
+      // (+55/47/39/31/23%) after a rain-stacked build dealt 81% of
+      // a ch.10 clear and pinned the dragon at the entrance;
+      // swordsman 萬劍訣 keeps 0.42 with +65/55/45/35/25% layers.
+      // See ARROW_RAIN_* / DMG_LAYERS in game.ts.
+      const mul = zone.slow ? 0.3 : zone.kind === "archer" ? ARROW_RAIN_TICK_MUL : 0.42;
+      const skillMul = layerMul(
+        zone.kind === "archer" ? "rain" : "skill2",
+        e.build.skill2DmgLv,
+      );
       for (const seg of [...e.segments]) {
         if (!seg.alive || seg.s <= 0) continue;
         const pos = pathPos(seg.s);
         if (Math.hypot(pos.x - zone.x, pos.y - zone.y) <= zone.radius + SEG_R) {
           if (zone.slow) seg.slowUntil = Math.max(seg.slowUntil, e.time + 0.6);
-          damageSegment(e, seg, atk * mul * skillMul * (zone.slow ? Math.pow(1.4, e.build.skill3Lv) : 1), { skill: true, source: zone.source });
+          damageSegment(e, seg, atk * mul * skillMul * (zone.slow ? layerMul("skill3", e.build.skill3Lv) : 1), { skill: true, source: zone.source });
         }
       }
     }
@@ -2719,88 +3190,205 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
   // Keep the zone alive until its last weapons have landed and faded.
   e.zones = e.zones.filter((z) => e.time < z.until || z.drops.length > 0);
 
-  // --- 御劍劍陣: the formation roams the field diagonally, slashing
-  // dragon segments its swords touch, bouncing irregularly off the
-  // walls and dissipating on the fourth wall contact. Movement is
-  // sub-stepped so a fast array can neither tunnel through a wall
-  // nor skip over a segment between frames.
-  if (e.swordArray) {
-    const arr = e.swordArray;
-    const { count, radius, spin, speed } = swordArrayParams(e);
-    const power = Math.pow(1.4, e.build.skill3Lv);
-    const minX = radius + 8;
-    const maxX = W - radius - 8;
-    const minY = radius + 8;
-    const maxY = H - radius - 8;
-    const subSteps = Math.max(1, Math.ceil((speed * dt) / 12));
-    const sdt = dt / subSteps;
-    for (let step = 0; step < subSteps && e.swordArray; step += 1) {
-      arr.angle += spin * sdt;
-      arr.x += arr.vx * sdt;
-      arr.y += arr.vy * sdt;
-      let hitLeft = false;
-      let hitRight = false;
-      let hitTop = false;
-      let hitBottom = false;
-      if (arr.x < minX) { arr.x = minX; arr.vx = Math.abs(arr.vx); hitLeft = true; }
-      else if (arr.x > maxX) { arr.x = maxX; arr.vx = -Math.abs(arr.vx); hitRight = true; }
-      if (arr.y < minY) { arr.y = minY; arr.vy = Math.abs(arr.vy); hitTop = true; }
-      else if (arr.y > maxY) { arr.y = maxY; arr.vy = -Math.abs(arr.vy); hitBottom = true; }
-      if (hitLeft || hitRight || hitTop || hitBottom) {
-        arr.wallHits += (hitLeft || hitRight ? 1 : 0) + (hitTop || hitBottom ? 1 : 0);
-        if (arr.wallHits >= SWORD_ARRAY_WALL_MAX) {
-          burst(e, arr.x, arr.y, "#7dd3fc", 30);
-          burst(e, arr.x, arr.y, "#e0f2fe", 16);
-          addFloater(e, arr.x, arr.y - radius - 14, "劍陣消散", "#7dd3fc", true);
-          if (!muted) beep(880, 0.22, "sawtooth", 0.05, 220);
-          e.swordArray = null;
-          break;
-        }
-        // Irregular rebound: reflect, then veer by a random angle so
-        // the path never settles into a predictable loop, keeping
-        // both components clearly diagonal and pointed back inside.
-        const veer = (0.18 + Math.random() * 0.26) * (Math.random() < 0.5 ? -1 : 1);
-        const cos = Math.cos(veer);
-        const sin = Math.sin(veer);
-        const vx = arr.vx * cos - arr.vy * sin;
-        const vy = arr.vx * sin + arr.vy * cos;
-        arr.vx = vx;
-        arr.vy = vy;
-        if (hitLeft) arr.vx = Math.abs(arr.vx);
-        if (hitRight) arr.vx = -Math.abs(arr.vx);
-        if (hitTop) arr.vy = Math.abs(arr.vy);
-        if (hitBottom) arr.vy = -Math.abs(arr.vy);
-        const floor = speed * 0.38;
-        if (Math.abs(arr.vx) < floor) arr.vx = Math.sign(arr.vx || 1) * floor;
-        if (Math.abs(arr.vy) < floor) arr.vy = Math.sign(arr.vy || 1) * floor;
-        const mag = Math.hypot(arr.vx, arr.vy) || 1;
-        arr.vx = (arr.vx / mag) * speed;
-        arr.vy = (arr.vy / mag) * speed;
-        burst(e, arr.x, arr.y, "#7dd3fc", 12);
-        addFloater(e, arr.x, arr.y - radius - 14, `劍陣反彈 ${arr.wallHits}/${SWORD_ARRAY_WALL_MAX}`, "#7dd3fc");
-        if (!muted) beep(1320, 0.12, "triangle", 0.05, 1760);
+  // --- 御劍劍陣: the mother array races at the first enemy (steering
+  // toward the nearest on-field segment so a moving dragon cannot
+  // simply sidestep it); on contact its touching swords slash, then
+  // it splits into three sub-arrays that roam fast and diagonally,
+  // bouncing irregularly off the walls, each dissipating after its
+  // own SWORD_ARRAY_BOUNCE_MAX-th rebound. Movement is sub-stepped
+  // so a fast array can neither tunnel through a wall nor skip over
+  // a segment between frames.
+  if (e.swordArrays.length > 0) {
+    const power = layerMul("skill3", e.build.skill3Lv);
+    const slash = (arr: SwordArray, i: number, seg: Segment, sx: number, sy: number) => {
+      e.swordArrayHitAt.set((arr.id * 16 + i) * 1000000 + seg.id, e.time + 0.45);
+      burst(e, sx, sy, "#7dd3fc", 7);
+      damageSegment(e, seg, atk * SWORD_ARRAY_DMG_MUL * power, {
+        skill: true, source: "skill3", hitPos: { x: sx, y: sy },
+      });
+    };
+    const survivors: SwordArray[] = [];
+    for (const arr of e.swordArrays) {
+      const { count, radius, spin, speed } = swordArrayParams(e, arr.split);
+      const minX = radius + 8;
+      const maxX = W - radius - 8;
+      const minY = radius + 8;
+      const maxY = H - radius - 8;
+      const subSteps = Math.max(1, Math.ceil((speed * dt) / 12));
+      const sdt = dt / subSteps;
+      let alive = true;
+      let spawned: SwordArray[] = [];
+      if (arr.dissipateAt > 0 && e.time >= arr.dissipateAt) {
+        // The grace flight after the final rebound is over.
+        burst(e, arr.x, arr.y, "#7dd3fc", 26);
+        burst(e, arr.x, arr.y, "#e0f2fe", 14);
+        addFloater(e, arr.x, arr.y - radius - 14, "劍陣消散", "#7dd3fc", true);
+        if (!muted) beep(880, 0.2, "sawtooth", 0.045, 220);
+        alive = false;
       }
-      // Every sword slashes on its own: the hit cooldown is per
-      // (sword, segment), so a segment touched by three swords takes
-      // three hits with three floaters — never one shared array hit.
-      // Per-sword damage raised 0.9 -> 1.35x atk (it felt weak).
-      for (let i = 0; i < count; i += 1) {
-        const a = arr.angle + (i / count) * Math.PI * 2;
-        const sx = arr.x + Math.cos(a) * radius;
-        const sy = arr.y + Math.sin(a) * radius * 0.82;
-        for (const seg of [...e.segments]) {
-          if (!seg.alive || seg.s <= 0 || seg.s >= PATH_LEN) continue;
-          const hitKey = i * 1000000 + seg.id;
-          if (e.time < (e.swordArrayHitAt.get(hitKey) ?? 0)) continue;
-          const pos = pathPos(seg.s);
-          if (Math.hypot(pos.x - sx, pos.y - sy) <= 38) {
-            e.swordArrayHitAt.set(hitKey, e.time + 0.4);
-            burst(e, sx, sy, "#7dd3fc", 7);
-            damageSegment(e, seg, atk * 1.35 * power, {
-              skill: true, source: "skill3", hitPos: { x: sx, y: sy },
-            });
+      for (let step = 0; step < subSteps && alive; step += 1) {
+        if (!arr.split) {
+          // Mother array: steer toward the nearest enemy still on
+          // the field (the first enemy it will touch) — or, while
+          // any enemy is in the front zone, straight at the
+          // frontmost segment, so it splits on the front line
+          // instead of the denser back rows. If the field emptied
+          // under it, it keeps its heading and the safety timeout
+          // below dissipates it instead of roaming forever.
+          let target: Segment | null = frontmostSeg(frontZoneSegs(e));
+          if (!target) {
+            let targetDist = Infinity;
+            for (const seg of e.segments) {
+              if (!seg.alive || seg.s <= 0 || seg.s >= PATH_LEN) continue;
+              const pos = pathPos(seg.s);
+              const d = Math.hypot(pos.x - arr.x, pos.y - arr.y);
+              if (d < targetDist) { targetDist = d; target = seg; }
+            }
+          }
+          if (target) {
+            const pos = pathPos(target.s);
+            const want = Math.atan2(pos.y - arr.y, pos.x - arr.x);
+            const have = Math.atan2(arr.vy, arr.vx);
+            let turn = want - have;
+            while (turn > Math.PI) turn -= Math.PI * 2;
+            while (turn < -Math.PI) turn += Math.PI * 2;
+            const maxTurn = 3.4 * sdt;
+            const ang = have + Math.max(-maxTurn, Math.min(maxTurn, turn));
+            arr.vx = Math.cos(ang) * speed;
+            arr.vy = Math.sin(ang) * speed;
           }
         }
+        arr.angle += spin * sdt;
+        arr.x += arr.vx * sdt;
+        arr.y += arr.vy * sdt;
+        let hitLeft = false;
+        let hitRight = false;
+        let hitTop = false;
+        let hitBottom = false;
+        if (arr.x < minX) { arr.x = minX; arr.vx = Math.abs(arr.vx); hitLeft = true; }
+        else if (arr.x > maxX) { arr.x = maxX; arr.vx = -Math.abs(arr.vx); hitRight = true; }
+        if (arr.y < minY) { arr.y = minY; arr.vy = Math.abs(arr.vy); hitTop = true; }
+        else if (arr.y > maxY) { arr.y = maxY; arr.vy = -Math.abs(arr.vy); hitBottom = true; }
+        if (hitLeft || hitRight || hitTop || hitBottom) {
+          if (arr.split && arr.dissipateAt === 0) {
+            // Each sub-array counts its own rebounds — one per wall
+            // contact event, so a corner is a single rebound, never
+            // two. Completing the SWORD_ARRAY_BOUNCE_MAX-th rebound
+            // starts a short grace flight (so that last rebound is
+            // actually seen) and then it dissipates: six full
+            // rebounds, not five and gone on the sixth wall.
+            arr.wallHits += 1;
+            if (arr.wallHits >= SWORD_ARRAY_BOUNCE_MAX) {
+              arr.dissipateAt = e.time + 0.35;
+            }
+          }
+          // Irregular rebound: reflect, then veer by a random angle
+          // so the path never settles into a predictable loop,
+          // keeping both components clearly diagonal and pointed
+          // back inside. (The mother array just bounces and keeps
+          // seeking; only sub-arrays count wall contacts.)
+          const veer = (0.18 + Math.random() * 0.26) * (Math.random() < 0.5 ? -1 : 1);
+          const cos = Math.cos(veer);
+          const sin = Math.sin(veer);
+          const vx = arr.vx * cos - arr.vy * sin;
+          const vy = arr.vx * sin + arr.vy * cos;
+          arr.vx = vx;
+          arr.vy = vy;
+          if (hitLeft) arr.vx = Math.abs(arr.vx);
+          if (hitRight) arr.vx = -Math.abs(arr.vx);
+          if (hitTop) arr.vy = Math.abs(arr.vy);
+          if (hitBottom) arr.vy = -Math.abs(arr.vy);
+          const floor = speed * 0.38;
+          if (Math.abs(arr.vx) < floor) arr.vx = Math.sign(arr.vx || 1) * floor;
+          if (Math.abs(arr.vy) < floor) arr.vy = Math.sign(arr.vy || 1) * floor;
+          const mag = Math.hypot(arr.vx, arr.vy) || 1;
+          arr.vx = (arr.vx / mag) * speed;
+          arr.vy = (arr.vy / mag) * speed;
+          burst(e, arr.x, arr.y, "#7dd3fc", 10);
+          if (arr.split) {
+            addFloater(
+              e, arr.x, arr.y - radius - 14,
+              `劍陣反彈 ${arr.wallHits}/${SWORD_ARRAY_BOUNCE_MAX}`, "#7dd3fc",
+            );
+          }
+          if (!muted) beep(1320, 0.1, "triangle", 0.04, 1760);
+        }
+        if (!arr.split) {
+          // First-enemy contact: a sword touching a segment, or the
+          // formation centre reaching it (swords ride the ring, so a
+          // segment dead-centre is between blades). Touching swords
+          // each slash their segment first — per-sword damage and
+          // floaters, never one shared hit — then the mother splits.
+          let firstSeg: Segment | null = null;
+          let firstSword = 0;
+          let firstSx = arr.x;
+          let firstSy = arr.y;
+          let slashed = 0;
+          for (let i = 0; i < count; i += 1) {
+            const a = arr.angle + (i / count) * Math.PI * 2;
+            const sx = arr.x + Math.cos(a) * radius;
+            const sy = arr.y + Math.sin(a) * radius * 0.82;
+            for (const seg of [...e.segments]) {
+              if (!seg.alive || seg.s <= 0 || seg.s >= PATH_LEN) continue;
+              const pos = pathPos(seg.s);
+              const swordTouch = Math.hypot(pos.x - sx, pos.y - sy) <= 38;
+              const centreTouch = Math.hypot(pos.x - arr.x, pos.y - arr.y) <= radius + 14;
+              if (!swordTouch && !centreTouch) continue;
+              if (!firstSeg) {
+                firstSeg = seg; firstSword = i; firstSx = sx; firstSy = sy;
+              }
+              if (swordTouch) {
+                slash(arr, i, seg, sx, sy);
+                slashed += 1;
+              }
+            }
+          }
+          if (firstSeg) {
+            // Centre-only contact: the nearest blade still lands
+            // the opening slash on that first enemy.
+            if (slashed === 0 && firstSeg.alive) {
+              slash(arr, firstSword, firstSeg, firstSx, firstSy);
+            }
+            spawned = splitSwordArray(e, arr, muted);
+            alive = false;
+            break;
+          }
+          if (e.time - arr.bornAt > 5) {
+            burst(e, arr.x, arr.y, "#7dd3fc", 20);
+            addFloater(e, arr.x, arr.y - radius - 14, "劍陣未碰到敵人，消散", "#7dd3fc", true);
+            alive = false;
+            break;
+          }
+          continue;
+        }
+        // Sub-array: every sword slashes on its own. The hit
+        // cooldown is per (sub-array, sword, segment), so a segment
+        // touched by several swords — or by two sub-arrays at once —
+        // takes that many hits with that many floaters.
+        for (let i = 0; i < count; i += 1) {
+          const a = arr.angle + (i / count) * Math.PI * 2;
+          const sx = arr.x + Math.cos(a) * radius;
+          const sy = arr.y + Math.sin(a) * radius * 0.82;
+          for (const seg of [...e.segments]) {
+            if (!seg.alive || seg.s <= 0 || seg.s >= PATH_LEN) continue;
+            const hitKey = (arr.id * 16 + i) * 1000000 + seg.id;
+            if (e.time < (e.swordArrayHitAt.get(hitKey) ?? 0)) continue;
+            const pos = pathPos(seg.s);
+            if (Math.hypot(pos.x - sx, pos.y - sy) <= 36) {
+              slash(arr, i, seg, sx, sy);
+            }
+          }
+        }
+      }
+      if (alive) survivors.push(arr);
+      survivors.push(...spawned);
+    }
+    e.swordArrays = survivors;
+    // Prune stale hit-cooldown entries so the map cannot grow for
+    // the whole run (ids are unique per array, never reused).
+    if (e.swordArrayHitAt.size > 4000) {
+      for (const [key, until] of e.swordArrayHitAt) {
+        if (until <= e.time) e.swordArrayHitAt.delete(key);
       }
     }
   }
@@ -2862,20 +3450,26 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
       }
       if (e.time >= laser.start + 3) e.petLaser = null;
     }
-    const frontSegs = e.segments.filter((seg) => seg.alive && seg.s > 0 && seg.s < PATH_LEN);
-    const onPath = frontSegs.filter((seg) => seg.s > 320);
-    const pool = onPath.length > 0 ? onPath : frontSegs;
+    const onFieldSegs = e.segments.filter((seg) => seg.alive && seg.s > 0 && seg.s < PATH_LEN);
+    const onPath = onFieldSegs.filter((seg) => seg.s > 320);
+    // Front-priority: while any enemy is in the front zone every
+    // attacking pet works that zone first; above it, the old
+    // s > 320 deep-field pool applies (never the entering tail).
+    const frontZone = onFieldSegs.filter((seg) => seg.s >= FRONT_PRIORITY_S);
+    const pool = frontZone.length > 0 ? frontZone : onPath.length > 0 ? onPath : onFieldSegs;
+    const poolFrontmostS = frontmostSeg(pool)?.s ?? 0;
+    // AoE pet centres (fire dragon / rock giant): in the front
+    // zone the centre must stay within FRONT_CENTRE_BACK behind
+    // the frontmost enemy so the blast covers the head.
+    const petCentres = frontZone.length > 0
+      ? pool.filter((seg) => seg.s >= poolFrontmostS - FRONT_CENTRE_BACK)
+      : pool;
     e.petTimer -= dt;
     if (e.petTimer <= 0 && pool.length > 0) {
       if (pet.id === "fireDragon") {
-        // Densest spot on the path (same targeting as skill zones).
-        let best: Segment | null = null;
-        let bestCount = -1;
-        for (const seg of pool) {
-          let count = 0;
-          for (const other of pool) if (Math.abs(other.s - seg.s) < power.radius * 2) count += 1;
-          if (count > bestCount) { bestCount = count; best = seg; }
-        }
+        // Densest spot on the path (same targeting as skill zones;
+        // front-zone centre restriction via petCentres).
+        const best = densestCentre(petCentres, pool, power.radius * 2);
         if (best) {
           const c = pathPos(best.s);
           e.petFace = c.x < pp.x ? -1 : 1;
@@ -2928,7 +3522,7 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
         const chainMul = power.mul;
         const pts: Array<{ x: number; y: number }> = [{ x: pp.x, y: pp.y }];
         const hitIds = new Set<number>();
-        let cur: Segment | null = pool[0] ?? null;
+        let cur: Segment | null = frontmostSeg(pool);
         if (cur) e.petFace = pathPos(cur.s).x < pp.x ? -1 : 1;
         for (let jump = 0; jump < jumps && cur; jump += 1) {
           const pos = pathPos(cur.s);
@@ -2936,26 +3530,22 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
           hitIds.add(cur.id);
           burst(e, pos.x, pos.y, "#fde047", 6);
           damageSegment(e, cur, atk * chainMul * petGrowthMul(e) * Math.pow(decay, jump), { source: "pet" });
-          let next: Segment | null = null;
-          let nd = 175;
-          for (const seg of e.segments) {
-            if (!seg.alive || seg.s <= 0 || seg.s >= PATH_LEN || hitIds.has(seg.id)) continue;
-            const sp = pathPos(seg.s);
-            const d = Math.hypot(sp.x - pos.x, sp.y - pos.y);
-            if (d < nd) { nd = d; next = seg; }
-          }
-          cur = next;
+          cur = chainNext(e, pos, hitIds);
         }
         e.chainFx.push({ pts, until: e.time + 0.26, color: "#fde047" });
         if (!muted) beep(2093, 0.12, "square", 0.04, 784);
       } else if (pet.id === "robot") {
         e.petTimer = power.cd;
-        let nearest: Segment | null = null;
-        let nd = Infinity;
-        for (const seg of pool) {
-          const pos = pathPos(seg.s);
-          const d = Math.hypot(pos.x - pp.x, pos.y - pp.y);
-          if (d < nd) { nd = d; nearest = seg; }
+        // Front zone active: shoot the frontmost segment, not
+        // merely the front-zone segment nearest the pet station.
+        let nearest: Segment | null = frontZone.length > 0 ? frontmostSeg(pool) : null;
+        if (!nearest) {
+          let nd = Infinity;
+          for (const seg of pool) {
+            const pos = pathPos(seg.s);
+            const d = Math.hypot(pos.x - pp.x, pos.y - pp.y);
+            if (d < nd) { nd = d; nearest = seg; }
+          }
         }
         if (nearest) {
           e.petFace = pathPos(nearest.s).x < pp.x ? -1 : 1;
@@ -2974,14 +3564,14 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
             source: "pet", petShot: true,
             dmgMul: (power.mul * petGrowthMul(e)) / swordMul,
           });
-          if (!muted && e.time - e.lastShotSound > 0.2) {
-            e.lastShotSound = e.time;
+          if (!muted && e.time - e.lastPetSound > 0.2) {
+            e.lastPetSound = e.time;
             beep(520, 0.05, "square", 0.025, 260);
           }
         }
       } else if (pet.id === "owl") {
         e.petTimer = power.cd;
-        const front = pool[0];
+        const front = frontmostSeg(pool);
         if (front) {
           e.petFace = pathPos(front.s).x < pp.x ? -1 : 1;
           petCastAnim(e, 0.6);
@@ -3011,16 +3601,11 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
         }
       } else if (pet.id === "rockGiant") {
         e.petTimer = power.cd;
-        // Densest spot on the path (same targeting as the fire dragon);
-        // the boulder flies there and damage + slow land on impact,
+        // Densest spot on the path (same targeting as the fire
+        // dragon, front-zone centre restriction included); the
+        // boulder flies there and damage + slow land on impact,
         // timed to the throw/impact frames.
-        let best: Segment | null = null;
-        let bestCount = -1;
-        for (const seg of pool) {
-          let count = 0;
-          for (const other of pool) if (Math.abs(other.s - seg.s) < power.radius * 2) count += 1;
-          if (count > bestCount) { bestCount = count; best = seg; }
-        }
+        const best = densestCentre(petCentres, pool, power.radius * 2);
         if (best && !e.petRock) {
           const c = pathPos(best.s);
           e.petFace = c.x < pp.x ? -1 : 1;
@@ -3250,6 +3835,7 @@ function stepEngine(e: Engine, dtRaw: number, muted: boolean) {
 // bursts, stroke and tiles bridge the gap (no cross-section caps, no
 // extra head at the break) while the retreat movement underneath is
 // unchanged. HP numbers and +- orbs stay mounted on the body.
+
 function normTilt(angle: number): number {
   let a = angle;
   while (a > Math.PI / 2) a -= Math.PI;
@@ -4241,8 +4827,12 @@ function drawGame(ctx: CanvasRenderingContext2D, e: Engine) {
     }
     const dh = (dw * DEMON_CELL_H) / DEMON_CELL_W;
     ctx.save();
-    if (v.phase === "strike" && frame >= 10) {
-      ctx.globalAlpha = Math.max(0.25, 1 - (t / DEMON_STRIKE_T - 0.66) * 1.8);
+    if (v.phase === "strike") {
+      // The round can outlive its演出 while re-locked arrows are
+      // still flying; the strike frames themselves end on time.
+      ctx.globalAlpha = t >= DEMON_STRIKE_T
+        ? 0
+        : frame >= 10 ? Math.max(0.25, 1 - (t / DEMON_STRIKE_T - 0.66) * 1.8) : 1;
     }
     ctx.drawImage(
       demonArrowFramesImg,
@@ -4666,18 +5256,24 @@ function drawGame(ctx: CanvasRenderingContext2D, e: Engine) {
     ctx.textBaseline = "alphabetic";
   }
 
-  // 御劍劍陣: the roaming formation (dashed ring, tangent swords,
-  // motion trail, wall-contact pips), clearly distinct from 萬劍訣's
-  // sky-falling swords and never centred on the hero.
-  if (e.swordArray) {
-    const arr = e.swordArray;
-    const { count, radius, speed } = swordArrayParams(e);
+  // 御劍劍陣 formations (dashed ring, tangent swords, motion trail):
+  // the mother array flies bigger with a pulsing core until it
+  // touches the first enemy; each split sub-array is smaller, in
+  // its own shade of sky, with SWORD_ARRAY_BOUNCE_MAX rebound pips
+  // above it (filled = rebounds completed; full = dissipating).
+  // Clearly distinct from 萬劍訣's sky-falling swords and never
+  // centred on the hero.
+  for (const arr of e.swordArrays) {
+    const { count, radius, speed } = swordArrayParams(e, arr.split);
     const cx = arr.x;
     const cy = arr.y;
+    const shade = arr.split
+      ? (["125,211,252", "56,189,248", "165,243,252"][arr.id % 3] ?? "125,211,252")
+      : "125,211,252";
     ctx.save();
     // fading trail behind the direction of travel
     for (let t = 3; t >= 1; t -= 1) {
-      ctx.strokeStyle = `rgba(125,211,252,${0.10 + (3 - t) * 0.07})`;
+      ctx.strokeStyle = `rgba(${shade},${0.10 + (3 - t) * 0.07})`;
       ctx.lineWidth = 2;
       ctx.beginPath();
       ctx.ellipse(
@@ -4686,18 +5282,30 @@ function drawGame(ctx: CanvasRenderingContext2D, e: Engine) {
       );
       ctx.stroke();
     }
-    ctx.strokeStyle = "rgba(125,211,252,0.45)";
-    ctx.lineWidth = 2;
+    ctx.strokeStyle = `rgba(${shade},${arr.split ? 0.45 : 0.7})`;
+    ctx.lineWidth = arr.split ? 2 : 2.5;
     ctx.setLineDash([6, 8]);
     ctx.beginPath();
     ctx.ellipse(cx, cy, radius, radius * 0.82, 0, 0, Math.PI * 2);
     ctx.stroke();
     ctx.setLineDash([]);
+    if (!arr.split) {
+      // Pulsing core: this one has not split yet.
+      const pulse = 0.6 + 0.4 * Math.sin(e.time * 14);
+      ctx.fillStyle = `rgba(224,242,254,${0.55 * pulse})`;
+      ctx.beginPath();
+      ctx.arc(cx, cy, 9 + pulse * 4, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = "#e0f2fe";
+      ctx.beginPath();
+      ctx.arc(cx, cy, 4.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
     for (let i = 0; i < count; i += 1) {
       const a = arr.angle + (i / count) * Math.PI * 2;
       const sx = cx + Math.cos(a) * radius;
       const sy = cy + Math.sin(a) * radius * 0.82;
-      ctx.strokeStyle = "rgba(125,211,252,0.5)";
+      ctx.strokeStyle = `rgba(${shade},0.5)`;
       ctx.lineWidth = 5;
       ctx.lineCap = "round";
       ctx.beginPath();
@@ -4717,25 +5325,30 @@ function drawGame(ctx: CanvasRenderingContext2D, e: Engine) {
       ctx.restore();
       burstGlow(ctx, sx, sy);
     }
-    // wall-contact pips: filled = walls already touched (3rd = gone)
-    for (let i = 0; i < 3; i += 1) {
-      ctx.beginPath();
-      ctx.arc(cx + (i - 1) * 16, cy - radius * 0.82 - 14, 5, 0, Math.PI * 2);
-      if (i < arr.wallHits) {
-        ctx.fillStyle = "#38bdf8";
-        ctx.fill();
-      } else {
-        ctx.strokeStyle = "rgba(125,211,252,0.8)";
-        ctx.lineWidth = 1.5;
-        ctx.stroke();
+    if (arr.split) {
+      for (let i = 0; i < SWORD_ARRAY_BOUNCE_MAX; i += 1) {
+        ctx.beginPath();
+        ctx.arc(
+          cx + (i - (SWORD_ARRAY_BOUNCE_MAX - 1) / 2) * 13,
+          cy - radius * 0.82 - 13, 4, 0, Math.PI * 2,
+        );
+        if (i < arr.wallHits) {
+          ctx.fillStyle = `rgb(${shade})`;
+          ctx.fill();
+        } else {
+          ctx.strokeStyle = `rgba(${shade},0.8)`;
+          ctx.lineWidth = 1.5;
+          ctx.stroke();
+        }
       }
     }
     ctx.restore();
   }
 
   // Flying robots (gunner ult): the user's 12 frames — idle, charge,
-  // machine-gun fire looped in sync with the 0.16s volleys (bullets
-  // leave from the muzzle the firing frames show), then cooldown
+  // machine-gun fire looped in sync with the volleys (left shell /
+  // centre laser / right shell leave from the muzzle the firing
+  // frames show), then cooldown
   // smoke at the end. Left robot mirrored so both guns point outward.
   if (e.time < e.robotsUntil) {
     const elapsed = e.time - e.robotsStart;
@@ -4743,7 +5356,7 @@ function drawGame(ctx: CanvasRenderingContext2D, e: Engine) {
     const frame = elapsed < 0.13 ? 0
       : elapsed < 0.26 ? 1
       : remain < 0.52 ? 7 + Math.min(4, Math.floor((0.52 - remain) / 0.104))
-      : 2 + (Math.floor((elapsed - 0.26) / 0.16) % 5);
+      : 2 + (Math.floor((elapsed - 0.26) / ROBOT_VOLLEY_T) % 5);
     for (const dir of [-1, 1]) {
       const rx = e.heroX + dir * 54;
       const ry = HERO_Y - 96 + Math.sin(e.time * 6 + dir) * 5;
@@ -4835,10 +5448,14 @@ interface HudState {
   killsNeed: number; attack: number; time: number;
   skill2Cd: number; ultCd: number; hasSkill2: boolean; hasUlt: boolean;
   projectiles: number; bounce: number; pierce: number;
-  hasExtra: boolean; extraCd: number; gatlingLeft: number; demonArrowLeft: number; robotsLeft: number; swordLv: number;
+  hasExtra: boolean; extraCd: number; gatlingLeft: number; demonArrowLeft: number; demonChain: number; demonChasePending: number; robotsLeft: number; swordLv: number;
   phaseName: string; phaseDesc: string; combo: number; shieldCharges: number;
   hasSkill3: boolean; skill3Cd: number; bonusStars: number; demonStage: boolean;
-  skillLv: number; skillMul: number; burstLeft: number; swordArrayHits: number;
+  skillLv: number; skillMul: number; burstLeft: number;
+  /** 御劍劍陣 HUD: split sub-arrays in flight (-1 = none, 0 = mother
+   *  array still seeking its first enemy) + the highest wall count
+   *  among them. */
+  swordArrayCount: number; swordArrayHits: number;
 }
 
 /** One row of the end-of-run damage table. */
@@ -4903,7 +5520,7 @@ function petEffectText(id: PetId, lv: number): string {
     case "guineaPig":
       return `免費光環（不會攻擊、不進化究極體，升級光環持續變強）：全程攻擊 +${pw.atkPct.toFixed(1)}%、射速 +${pw.ratePct.toFixed(1)}%、結算天賦星星 +${pw.starPct.toFixed(1)}%；戰鬥中在底部左右跑、偶爾停下吃瓜子`;
     case "fireDragon":
-      return `每 ${pw.cd} 秒噴火：密集處半徑 ${Math.round(pw.radius)} 內每段 ${pw.mul.toFixed(2)} 倍攻擊傷害（隨主角攻擊、技能層數與章節成長）`
+      return `每 ${pw.cd} 秒噴火：密集處（敵人進前線路段後改打前線）半徑 ${Math.round(pw.radius)} 內每段 ${pw.mul.toFixed(2)} 倍攻擊傷害（隨主角攻擊、技能層數與章節成長）`
         + ultNote("🔥火焰激光", `每噴火 4 次後改放激光柱（維持 3 秒、每秒跳傷一次共 3 跳，柱身與柱底範圍內每段 ${pw.laserMul.toFixed(2)} 倍攻擊${lv >= 30 ? "，超究極體激光更粗" : ""}，傷害計入寵物列）`, "究極技能");
     case "thunderBird":
       return `每 ${pw.cd} 秒閃電連鎖 ${pw.jumps} 段：首段 ${pw.mul.toFixed(2)} 倍攻擊、逐跳衰減 15%（隨主角成長）`
@@ -4925,7 +5542,7 @@ function petEffectText(id: PetId, lv: number): string {
       return `每 ${pw.cd} 秒俯衝龍頭 ${pw.mul.toFixed(2)} 倍攻擊（隨主角成長）；暴擊率 +${pw.critPct.toFixed(1)}%、過關天賦星星 +${pw.starPct.toFixed(1)}%、寶箱／精英額外天賦 ★+1`
         + ultNote("🌙月夜增益", `基礎俯衝已強化；每俯衝 4 次後攻擊 +${pw.ultMul}%・暴擊率 +${pw.ultCount}% 持續 ${pw.ultDur} 秒（先不做進階攻擊技能）`);
     case "rockGiant":
-      return `每 ${pw.cd} 秒投石密集處：半徑 ${Math.round(pw.radius)} 內每段 ${pw.mul.toFixed(2)} 倍攻擊（隨主角成長）＋減速 50% 持續 ${pw.slowDur.toFixed(1)} 秒；開局護盾 +1 且每 ${pw.shieldCd.toFixed(0)} 秒補 1 層（最多 2，擋紅球／火球懲罰一次）`
+      return `每 ${pw.cd} 秒投石密集處（敵人進前線路段後改打前線）：半徑 ${Math.round(pw.radius)} 內每段 ${pw.mul.toFixed(2)} 倍攻擊（隨主角成長）＋減速 50% 持續 ${pw.slowDur.toFixed(1)} 秒；開局護盾 +1 且每 ${pw.shieldCd.toFixed(0)} 秒補 1 層（最多 2，擋紅球／火球懲罰一次）`
         + ultNote("🪨大地守護", `基礎投石已強化；每投石 ${pw.ultCount} 次後護盾補滿（2 層）＋全場龍減速 ${pw.ultMul}% 持續 ${pw.ultDur} 秒（先不做進階攻擊技能）`);
   }
 }
@@ -5112,6 +5729,15 @@ export function App() {
 
   const cls = CLASSES[save.selectedClass];
   const maxChapter = save.clearedChapter + 1;
+  // Enemy HP scales with the equipped pet's level (Lv.18 -> x3.6).
+  const equippedPetLv = save.equippedPet ? (save.pets[save.equippedPet] ?? 0) : 0;
+  const equippedPetHpMul = petHpMul(equippedPetLv);
+  const equippedPetHpText = `敵人血量額外 x${equippedPetHpMul.toFixed(1)}`;
+
+  // Battle BGM only lives on the battle screen.
+  useEffect(() => {
+    if (screen !== "battle") stopBgmAudio();
+  }, [screen]);
 
   // Demon stage is no longer rolled into formal chapters; clear any
   // old per-chapter rolls so they can never resurface.
@@ -5163,6 +5789,7 @@ export function App() {
       const blocked = cards !== null || paused || result !== null || warning;
       if (!blocked) stepEngine(e, dt, saveRef.current.muted);
       syncGatlingAudio(e, blocked, saveRef.current.muted);
+      syncBgmAudio(!e.over, blocked, saveRef.current.muted);
 
       const ctx = canvas.getContext("2d");
       if (ctx) {
@@ -5189,6 +5816,8 @@ export function App() {
           extraCd: Math.max(0, e.extraReadyAt - e.time),
           gatlingLeft: e.gatling ? Math.max(0, e.gatling.fireUntil - e.time) : 0,
           demonArrowLeft: e.demonArrow ? e.demonArrow.shots : 0,
+          demonChain: e.demonArrow ? e.demonArrow.chain : 0,
+          demonChasePending: e.demonChasePending,
           robotsLeft: Math.max(0, e.robotsUntil - e.time),
           swordLv: e.build.swordLv,
           phaseName: e.phaseName, phaseDesc: e.phaseDesc, combo: e.combo,
@@ -5197,7 +5826,12 @@ export function App() {
           bonusStars: e.bonusStars, demonStage: e.demonStage,
           skillLv: skillLevels(e), skillMul: skillSetMul(e),
           burstLeft: Math.max(0, e.burstUntil - e.time),
-          swordArrayHits: e.swordArray ? e.swordArray.wallHits : -1,
+          swordArrayCount: e.swordArrays.length === 0
+            ? -1
+            : e.swordArrays.filter((arr) => arr.split).length,
+          swordArrayHits: e.swordArrays.reduce(
+            (max, arr) => Math.max(max, arr.split ? arr.wallHits : 0), 0,
+          ),
         });
       }
 
@@ -5403,16 +6037,16 @@ export function App() {
               <span>・{cls.skill2.name} {hud.skill2Cd > 0 ? `${hud.skill2Cd.toFixed(0)}s` : "就緒"}</span>
             )}
             {hud?.hasExtra && (
-              <span>・{cls.extraSkill?.name ?? "格林機關槍"} {hud.demonArrowLeft > 0 ? `鎖定齊射 ${hud.demonArrowLeft}發` : hud.gatlingLeft > 0 ? `連發中 ${hud.gatlingLeft.toFixed(1)}s` : hud.extraCd > 0 ? `${hud.extraCd.toFixed(0)}s` : "就緒"}</span>
+              <span>・{cls.extraSkill?.name ?? "格林機關槍"} {hud.demonArrowLeft > 0 ? (hud.demonChain > 0 ? `追擊 ${hud.demonChain}/${DEMON_ARROW_CHASE_MAX}・齊射 ${hud.demonArrowLeft}發` : `鎖定齊射 ${hud.demonArrowLeft}發`) : hud.demonChasePending > 0 ? `追擊 ${hud.demonChasePending}/${DEMON_ARROW_CHASE_MAX} 待鎖定` : hud.gatlingLeft > 0 ? `連發中 ${hud.gatlingLeft.toFixed(1)}s` : hud.extraCd > 0 ? `${hud.extraCd.toFixed(0)}s` : "就緒"}</span>
             )}
             {(hud?.robotsLeft ?? 0) > 0 && <span>・飛行機器人 {hud?.robotsLeft.toFixed(0)}s</span>}
             {cls.evolves && (
               <span>・{(hud?.swordLv ?? 0) >= 1 ? `劍氣 Lv.${hud?.swordLv}（每發打 3 段）` : "飛劍強化 0/3"}</span>
             )}
-            {(hud?.swordArrayHits ?? -1) >= 0 && <span className="font-bold text-sky-300">・御劍劍陣 碰牆 {hud?.swordArrayHits}/{SWORD_ARRAY_WALL_MAX}</span>}
+            {(hud?.swordArrayCount ?? -1) >= 0 && <span className="font-bold text-sky-300">・御劍劍陣 {hud?.swordArrayCount === 0 ? `母陣尋敵中・碰怪擴散x${SWORD_ARRAY_SPLIT_COUNT}` : `子陣x${hud?.swordArrayCount}・反彈 ${hud?.swordArrayHits}/${SWORD_ARRAY_BOUNCE_MAX}`}</span>}
             {save.equippedPet && (save.pets[save.equippedPet] ?? 0) > 0 && (
               <span className="font-bold" style={{ color: PETS[save.equippedPet].color }}>
-                ・{PETS[save.equippedPet].emoji} {PETS[save.equippedPet].name} Lv.{save.pets[save.equippedPet]}
+                ・{PETS[save.equippedPet].emoji} {PETS[save.equippedPet].name} Lv.{save.pets[save.equippedPet]}（{equippedPetHpText}）
               </span>
             )}
           </div>
@@ -5739,7 +6373,7 @@ export function App() {
         </div>
       )}
 
-      <h1 className="mt-4 text-lg font-black">章節（一局約 3~4 分鐘）</h1>
+      <h1 className="mt-4 text-lg font-black">章節（一局約 4~5 分鐘）</h1>
       <div className="mt-2 grid grid-cols-4 gap-2">
         {chapterButtons.map((ch) => {
           const locked = ch > maxChapter;
@@ -5858,7 +6492,7 @@ export function App() {
           <p className="mt-1 text-sm leading-6 text-[var(--dim)]">
             攻擊型自動打怪、Buff 型專心加成、均衡型兩邊都沾。寵物固定站在畫面右下角默默自動出手（不跟隨主角、不擋技能鈕；大小與位置固定，主角移動靠近也不會縮小或移位，保持不透明），傷害在結算表獨立一列；
             例外是免費寵物天竺鼠LULU：開局就解鎖、只有光環不會攻擊，戰鬥中照自己的路線在畫面底部左右跑來跑去、偶爾停下吃瓜子，主角移動不會影響她的大小與位置（保持不透明）。
-            用🐾肉球幣解鎖與升級（最高 Lv.{PET_MAX_LV}，LULU 升級半價；★天賦星星只升基礎天賦、兩種貨幣分開取得：通關／重打／惡魔特殊關 x2／每 100 擊殺里程碑都給肉球幣），Lv.4 成長（星光）、Lv.7 進化（光翼）、Lv.10 完全體（光環）、Lv.18 究極體（火焰光環＋數值跳升）、Lv.30 超究極體（雙光環＋大火焰光環）外觀光效會變，體型也變大；小火龍 Lv.18 換熔岩龍形態＋究極技能火焰激光，雷鳥／花精靈／石像鬼／小機器人／貓頭鷹 Lv.18 換究極體形態、Lv.30 換超究極體形態（岩石巨人圖待補、先以放大＋光效呈現）；其他寵物先不做進階攻擊技能、改強化基礎攻擊，有輔助招式的（花精靈／石像鬼／小機器人／貓頭鷹／岩石巨人）Lv.18 新增進階輔助技能、Lv.30 再強化；LULU 不進化究極體，升級光環持續變強。寵物已大幅強化（傷害約 2.2 倍、光環約 2 倍），怪物血量同步調漲 1/3。選單看正面、戰鬥中背面待機，出手時朝龍的方向播攻擊動作（LULU 選單正面、戰鬥側面跑／正面吃瓜子）。
+            用🐾肉球幣解鎖與升級（最高 Lv.{PET_MAX_LV}，LULU 升級半價；★天賦星星只升基礎天賦、兩種貨幣分開取得：通關／重打／惡魔特殊關 x2／每 100 擊殺里程碑都給肉球幣），Lv.4 成長（星光）、Lv.7 進化（光翼）、Lv.10 完全體（光環）、Lv.18 究極體（火焰光環＋數值跳升）、Lv.30 超究極體（雙光環＋大火焰光環）外觀光效會變，體型也變大；小火龍 Lv.18 換熔岩龍形態＋究極技能火焰激光，雷鳥／花精靈／石像鬼／小機器人／貓頭鷹 Lv.18 換究極體形態、Lv.30 換超究極體形態（岩石巨人圖待補、先以放大＋光效呈現）；其他寵物先不做進階攻擊技能、改強化基礎攻擊，有輔助招式的（花精靈／石像鬼／小機器人／貓頭鷹／岩石巨人）Lv.18 新增進階輔助技能、Lv.30 再強化；LULU 不進化究極體，升級光環持續變強。寵物已大幅強化（傷害約 2.2 倍、光環約 2 倍），怪物血量也同步調漲（現行 x1.125 之外，再依上場寵物等級額外調漲：每等 x0.2，Lv.10 x2、Lv.18 x3.6、Lv.30 x6，Lv.5 以下不額外調漲；換低等寵物或卸下就回到 x1.125 基準）。選單看正面、戰鬥中背面待機，出手時朝龍的方向播攻擊動作（LULU 選單正面、戰鬥側面跑／正面吃瓜子）。
           </p>
           {save.equippedPet && (save.pets[save.equippedPet] ?? 0) > 0 ? (
             <div className="mt-3 flex items-center gap-3 rounded-2xl bg-[var(--surface)] p-3">
@@ -5866,7 +6500,7 @@ export function App() {
               <div className="min-w-0 flex-1 text-sm">
                 <p className="font-black" style={{ color: PETS[save.equippedPet].color }}>
                   上場中：{PETS[save.equippedPet].name} Lv.{save.pets[save.equippedPet]}
-                  （{PETS[save.equippedPet].roleLabel}・{petStage(save.pets[save.equippedPet] ?? 1, save.equippedPet).label}）
+                  （{PETS[save.equippedPet].roleLabel}・{petStage(save.pets[save.equippedPet] ?? 1, save.equippedPet).label}・{equippedPetHpText}）
                 </p>
                 <p className="text-[var(--dim)]">{petEffectText(save.equippedPet, save.pets[save.equippedPet] ?? 1)}</p>
               </div>
@@ -5976,6 +6610,7 @@ export function App() {
                                     : lv < 30
                                       ? `・距超究極體 Lv.30 還差 ${30 - lv} 級`
                                       : "・超究極體達成"}
+                                ・上場敵人血量額外 x{petHpMul(lv).toFixed(1)}
                               </p>
                               <p className="mt-1.5 text-xs leading-5">{petEffectText(id, lv)}</p>
                               {lv < PET_MAX_LV && (
@@ -6061,7 +6696,7 @@ export function App() {
             </div>
           ))}
           <p className="mt-4 text-xs leading-5 text-[var(--dim)]">
-            寵物等級與上場選擇自動存在瀏覽器的 localStorage，舊存檔不受影響（LULU 會自動以 Lv.1 加入）。攻擊寵物只打已進場的龍段，傷害隨主角攻擊、戰鬥中技能層數／多重／射速與章節一起成長（寵物已大幅強化、怪物血量調漲 1/3，攻擊型約佔總傷三到四成，結算表看得到占比），不會把龍堵在出生點；對鋼鐵龍段保留六成傷害（普攻只剩四分之一）。LULU 不攻擊，光環增傷列在結算表的寵物列。
+            寵物等級與上場選擇自動存在瀏覽器的 localStorage，舊存檔不受影響（LULU 會自動以 Lv.1 加入）。攻擊寵物只打已進場的龍段，傷害隨主角攻擊、戰鬥中技能層數／多重／射速與章節一起成長（寵物已大幅強化、怪物血量現行 x1.125 再依上場寵物等級額外調漲每等 x0.2，結算表看得到占比），不會把龍堵在出生點；對鋼鐵龍段保留六成傷害（普攻只剩四分之一）。LULU 不攻擊，光環增傷列在結算表的寵物列。
           </p>
           {confirmPetReset && (
             <div
@@ -6145,11 +6780,11 @@ export function App() {
           aria-label="前往寵物頁"
         >
           {save.equippedPet && (save.pets[save.equippedPet] ?? 0) > 0
-            ? <>🐾 寵物上場中：{PETS[save.equippedPet].emoji} {PETS[save.equippedPet].name} Lv.{save.pets[save.equippedPet]}（{PETS[save.equippedPet].roleLabel}）— 點我換寵物／升級</>
-            : <>🐾 還沒帶寵物：天竺鼠LULU 免費已解鎖（光環陪跑吃瓜子），攻擊／Buff／均衡全部共 8 隻，點我去裝備一隻上場</>}
+            ? <>🐾 寵物上場中：{PETS[save.equippedPet].emoji} {PETS[save.equippedPet].name} Lv.{save.pets[save.equippedPet]}（{PETS[save.equippedPet].roleLabel}・{equippedPetHpText}）— 點我換寵物／升級</>
+            : <>🐾 還沒帶寵物：天竺鼠LULU 免費已解鎖（光環陪跑吃瓜子），攻擊／Buff／均衡全部共 8 隻，點我去裝備一隻上場（敵人血量依上場寵物等級額外調漲：每等 x0.2，Lv.10 x2、Lv.18 x3.6、Lv.30 x6）</>}
         </button>
         <p className="text-[var(--dim)]">
-          除基本攻擊外技能都有冷卻、不能連放，全部手動按鈕釋放（獵魔箭／格林機關槍／閃電鏈自動）；龍血是指數曲線（前期低清得爽、後段跳倍數到數千），普攻後段只剩鋪墊，要靠技能重複疊層（傷害／範圍／冷卻可疊 5 層）與集結質變：集結 3 層技能傷害提升、6 層技能命中減速、9 層技能擊殺返還冷卻、12 層開技能觸發 5 秒集結爆發。留技能等護盾祭司／寶箱龍／惡魔炮擊階段一起開，爆發窗打穿。
+          除基本攻擊外技能都有冷卻、不能連放，全部手動按鈕釋放（獵魔箭／格林機關槍／閃電鏈自動）；龍血是指數曲線（前期低清得爽、後段跳倍數到數千），普攻後段只剩鋪墊，要靠技能重複疊層（傷害／範圍／冷卻可疊 5 層）與集結質變：集結 3 層技能傷害提升、6 層技能命中減速、9 層技能擊殺返還冷卻、12 層開技能觸發 5 秒集結爆發。留技能等護盾祭司／寶箱龍／惡魔炮擊階段一起開，爆發窗打穿。自動鎖定前線優先：敵人還在上面路段時，技能與寵物照舊以怪物密集處為主；只要有敵人進到下半場路段（第四條橫向路段起、含更接近防線的全部路段），所有自動鎖定的技能與寵物（箭雨／萬劍訣／手榴彈／隕石術／星辰殞落／閃光彈／冰霜新星／御劍劍陣／獵魔箭／閃電鏈／格林機關槍／飛行機器人與攻擊寵物）就改以該前線路段的敵人為主，範圍招中心貼著最前面的敵人、不再只打後面密集處，免得龍頭漏過去只剩基礎攻擊在刮。
         </p>
       </div>
 
@@ -6219,7 +6854,9 @@ export function App() {
           <section>
             <h3 className="font-black text-[var(--text)]">目標與操作</h3>
             <ul className="list-disc pl-5">
-              <li>拖動移動角色（鍵盤左右也可），自動朝上射擊；龍頭碰到防線就輸，清完所有龍獲勝。一局約 3~4 分鐘，節奏緊湊：升等與技能冷卻都更快、階段事件約每 30 秒換一波、+/- 球更密；怪的血量沒有調弱（同擊殺數下反而更厚），龍速也會隨戰鬥等級漲，壓迫感拉滿但不會被堵在出生點。章節越高龍越快，後段血量大幅變厚，靠技能疊層打穿。</li>
+              <li>拖動移動角色（鍵盤左右也可），自動朝上射擊；龍頭碰到防線就輸，清完所有龍獲勝。一局約 4~5 分鐘，節奏緊湊：升等與技能冷卻都更快、階段事件約每 30 秒換一波、+/- 球更密；敵人血量現行 x1.125，再依上場寵物等級額外調漲（每等 x0.2：Lv.10 x2、Lv.18 x3.6、Lv.30 x6，Lv.5 以下不額外調漲；主畫面與寵物頁會顯示目前倍率，開局鎖定、戰鬥中換寵物不影響本局；畫面滿怪、龍頭壓到中場），龍速也會隨戰鬥等級漲，不會被堵在出生點。章節越高龍越快，後段血量大幅變厚，靠技能疊層打穿。</li>
+              <li>自動鎖定前線優先：敵人還在上面路段時，技能與寵物照舊以怪物密集處為主；只要有敵人進到下半場路段（第四條橫向路段起、含更接近防線的全部路段），所有自動鎖定的技能與寵物（箭雨／萬劍訣／手榴彈／隕石術／星辰殞落／閃光彈／冰霜新星／御劍劍陣／獵魔箭／閃電鏈／格林機關槍／飛行機器人與攻擊寵物）就改以該前線路段的敵人為主，範圍招中心貼著最前面的敵人、不再只打後面密集處，免得龍頭漏過去只剩基礎攻擊在刮。</li>
+              <li>戰鬥背景音樂：緊張刺激的管弦樂「Epic Boss Battle」（Juhani Junkala／SubspaceAudio，<a className="underline" href="https://opengameart.org/content/boss-battle-music" target="_blank" rel="noreferrer">OpenGameArt，CC0 免費免登入</a>），戰鬥中循環播放、選卡／暫停時自動變小聲；各音效獨立聲道可重疊播放（格林機槍連發時基礎攻擊聲照樣聽得到），靜音開關同時控制音樂與音效。</li>
               <li>多條單色龍依序進場，每條都有自己的頭、身、尾，顏色不相連。每段血量隨機波動，有低血段也有高血段，整體越後面越厚、同章總量維持平衡。打中間段會讓該龍前段後退，爭取時間。</li>
               <li>綠球 +1／+2、紅球 -1 掛在龍身上：打死那一段後球會往下掉，移動角色接住才生效——接住綠球本局攻擊增加，碰到紅球攻擊減少，躲開紅球就不扣；球落地沒接住就消失。攻擊加成有上限，不會無限膨脹。</li>
             </ul>
@@ -6236,23 +6873,23 @@ export function App() {
                 <span className="mx-1 inline-block h-3 w-3 rounded-sm border border-blue-500 bg-blue-800 align-[-2px]" aria-hidden="true" />
                 <b className="text-blue-300">藍色</b>——技能取得與強化、貫穿、連攜；
                 <span className="mx-1 inline-block h-3 w-3 rounded-sm border border-emerald-600 bg-emerald-800 align-[-2px]" aria-hidden="true" />
-                <b className="text-emerald-300">綠色</b>——攻擊、射速、暴擊等一般屬性，最常出現。大招就算一直沒抽到，戰鬥 Lv.8 起也會保證出現在三選一裡。
+                <b className="text-emerald-300">綠色</b>——攻擊、射速、暴擊等一般屬性，最常出現。自動技能（獵魔箭／格林機關槍／閃電鏈）戰鬥 Lv.6 起、大招 Lv.8 起，就算一直沒抽到也會保證出現在三選一裡，技能取得卡的出現權重也比強化／連攜卡高。
               </li>
-              <li>通用：多重（2／3／4 發，每發傷害遞減 100%／92%／85%／78%）、貫穿、攻擊 +25%、射速 +18%、暴擊 +12%。</li>
+              <li>通用：多重（2／3／4 發，每發傷害遞減 100%／92%／85%／78%）、貫穿、攻擊 +15%（上限 5 層，攻擊同時提高普攻與所有技能傷害）、射速 +18%、暴擊 +12%。</li>
               <li><b>彈跳（後期爽感）</b>：前期天賦池不出現，階段 5 後（或技能集結 6 層／擊殺 140）才稀有進池；上限 3 次，彈跳傷害依序衰減 70%／50%／35%，與貫穿共用每發最多額外命中 3 段，鋼鐵段擋下。後段血厚時負責整頁跳數字清小段，厚血段仍靠技能疊層集結。</li>
               <li>連攜質變：暴擊爆炸、擊殺連鎖閃電、磁吸接球（接綠球射速 +40%）、閃避護盾（躲紅球／火球得護盾＋怒氣）、技能命中返還冷卻、連殺狂潮（連殺 15+ 攻擊 +15%／射速 +25%）、背水一戰（龍頭逼近防線時全傷害 +35%）、接球狂熱（接綠球技能冷卻 -1.2 秒）。</li>
               <li>職業質變（每職業一張）：弓箭手獵風連珠（每 6 輪多 2 支側翼箭）、槍手彈藥鏈（每 5 輪多 2 發連射）、劍客劍心通明（劍氣每發橫掃 5 段）、法師元素共鳴（魔法彈命中分裂跳向鄰段 40%）。</li>
-              <li>技能疊層與集結：技能傷害／範圍／冷卻可重複抽疊至 5 層；技能總層數計入集結——3 層技能傷害提升、6 層技能命中減速、9 層技能擊殺返還冷卻、12 層開技能觸發集結爆發（5 秒技能傷害 +60%）。後段血厚到普攻打不動，靠疊層集結逆轉；HUD 顯示技能戰力與集結進度。</li>
+              <li>技能疊層與集結：技能傷害／範圍／冷卻可重複抽疊至 5 層，傷害疊層逐層遞減（第一層最痛、越疊越少，分散點不同技能比單招點滿更強）；技能總層數計入集結——3 層技能傷害提升、6 層技能命中減速、9 層技能擊殺返還冷卻、12 層開技能觸發集結爆發（5 秒技能傷害 +60%）。後段血厚到普攻打不動，靠疊層集結逆轉；HUD 顯示技能戰力與集結進度。</li>
               <li>技能加強（傷害／範圍／冷卻）必須先取得該技能，之後升等才會出現。除基本攻擊外技能都有冷卻、不能連放，升等可能抽到減少冷卻。</li>
             </ul>
           </section>
           <section>
             <h3 className="font-black text-[var(--text)]">四職業技能</h3>
             <ul className="list-disc pl-5">
-              <li><b>弓箭手</b>：箭雨（冷卻 9 秒，手動，怪物密集區持續降箭）；獵手標記（冷卻 12 秒，手動，標記前 6 段受傷 +50%、死亡爆炸）；獵魔箭（冷卻 16 秒，自動，6 發強力箭依序在腳下法陣出現、集體飛入漩渦異空間、再在鎖定目標旁出現全數同時攻擊，每發約 1.8 倍攻擊逐發跳字，優先鎖定惡魔段且對惡魔 +50% 傷害，沒有惡魔鎖血量最高段，無視前排阻擋，打死目標後未命中的箭直接換鎖下一個（惡魔優先／最高血）；每發額外附加目標最大 HP 6%（合計 36%，外加基礎傷害全數）、左右鄰段各扣自身最大 HP 3%／發（各合計 18%），只有附加傷害擴散、箭本體單體，附加與本體分開跳字；強化加傷害／發數，附加 % 與合計同步提高）；大招暴風箭（冷卻 20 秒，腳下聚風、暴風向上全貫穿到畫面外，不論中間有幾條龍，整條直線上的龍段全部命中，點按鈕釋放）。</li>
-              <li><b>槍手</b>：基礎單一手槍；手榴彈（冷卻 8 秒，手動，扔向怪物最密集處，單發範圍高傷害）；閃光彈（冷卻 14 秒，手動，範圍暈眩停住 2.5 秒）；格林機關槍（冷卻 12 秒，自動架設在怪物最密集的直線，持續連發 3.6 秒，彈幕寬度約打 3~5 隻，每發約 0.7 倍攻擊、貫穿 1 段、逐發跳字；強化加傷害／持續／寬度；連發音效為真實 M134 格林機槍錄音，<a className="underline" href="https://freesound.org/people/rob762x51/sounds/165042/" target="_blank" rel="noreferrer">rob762x51／Freesound，CC0</a>）；大招飛行機器人（冷卻 26 秒，召喚兩台持續機槍掃射約 12 秒，砲彈命中小範圍濺射、濺射與直擊同傷；每 3 次普攻每台額外射一發貫穿激光、傷害普通砲彈 2.5 倍，計入大招傷害列）。</li>
+              <li><b>弓箭手</b>：箭雨（冷卻 10 秒，手動，已深入場內的怪物密集區持續降箭，同時只能存在一片、重新施放取代舊的，不守入口；傷害疊層遞減 +55/47/39/31/23%、冷卻疊層 -15%／層，比單發技能溫和，避免點高後整場只剩箭雨、怪卡在入口）；獵手標記（冷卻 12 秒，手動，標記前 6 段受傷 +50%、死亡爆炸）；獵魔箭（冷卻 16 秒，自動，6 發強力箭依序在腳下法陣出現、集體飛入漩渦異空間、再在鎖定目標旁出現全數同時攻擊，每發約 1.6 倍攻擊逐發跳字，前線路段有敵人時先鎖該路段內（該路段內仍惡魔優先／最高血），否則優先鎖定惡魔段且對惡魔 +50% 傷害，沒有惡魔鎖血量最高段，無視前排阻擋；這一輪打死鎖定目標就刷新追擊、再施放一輪同樣 6 發鎖下一個（同樣惡魔優先／最高血），最多追擊 3 輪，某一輪沒打死或追擊達上限就進冷卻，目標被其他傷害打死時未命中的箭換鎖下一個；每發額外附加目標最大 HP 3%（合計 18%，外加基礎傷害全數，每發附加不超過 3 倍攻擊）、左右鄰段各扣自身最大 HP 1.5%／發（各合計 9%，每發不超過 1.5 倍攻擊），只有附加傷害擴散、箭本體單體，附加與本體分開跳字；強化加傷害／發數，附加 % 與合計同步提高，追擊輪同樣適用）；大招暴風箭（冷卻 20 秒，腳下聚風、暴風向上全貫穿到畫面外，不論中間有幾條龍，整條直線上的龍段全部命中，每段約 17.5 倍攻擊，點按鈕釋放）。</li>
+              <li><b>槍手</b>：基礎單一手槍；手榴彈（冷卻 8 秒，手動，扔向怪物最密集處，單發範圍高傷害）；閃光彈（冷卻 14 秒，手動，範圍暈眩停住 2.5 秒）；格林機關槍（冷卻 12 秒，自動架設在怪物最密集的直線，持續連發 3.6 秒，彈幕寬度約打 3~5 隻，每發約 0.7 倍攻擊、貫穿 1 段、逐發跳字；強化加傷害／持續／寬度；連發音效為真實 M134 格林機槍錄音，<a className="underline" href="https://freesound.org/people/rob762x51/sounds/165042/" target="_blank" rel="noreferrer">rob762x51／Freesound，CC0</a>）；大招飛行機器人（冷卻 26 秒，召喚兩台持續掃射約 12 秒；每台每次攻擊同時射三發——左、右各一發基礎砲彈（命中小範圍濺射、濺射與直擊同傷），中間一發雷射激光，兩台一次共 6 發，攻擊頻率不變；激光傷害為基礎砲彈 3 倍、無限貫穿（鋼鐵段也擋不住），計入大招傷害列）。</li>
               <li><b>女法師</b>：普攻魔法彈；隕石術（冷卻 9 秒，手動，怪物密集處法陣預警後一顆大隕石墜落，範圍單發高傷害約 6 倍攻擊，強化加傷害與爆炸範圍）；冰霜新星（冷卻 12 秒，手動，範圍傷害＋減速 50% 持續 3 秒阻擋推進）；閃電鏈（冷卻 7 秒，自動，連鎖跳向附近 6 段、傷害逐跳衰減）；大招星辰殞落（冷卻 36 秒，怪物密集處法陣預警後約 1/3 螢幕星辰轟炸，8 段多段傷害、每段約 2.1 倍攻擊合計約 16.8 倍；強化加段數與範圍、冷卻天賦可縮短）。</li>
-              <li><b>修仙劍客</b>：基礎飛劍，抽到「飛劍強化」一次就變寬幅劍氣、每發橫掃 3 段（主目標全傷、另外兩段 15%→22%→30%），強化越多次橫幅越寬、第三次進化大劍氣，多重一樣分裂成多道劍氣（後期彈跳上限 3 次衰減／加傷害保留，唯一基礎進化）；萬劍訣（冷卻 9 秒，手動，天上持續降下大量飛劍）；御劍劍陣（冷卻 13 秒，手動，3~6 把飛劍結陣朝怪物最密集處丟出、不規則斜向移動、碰牆反彈、碰牆第 4 次消散，每把劍碰到龍段各自斬擊扣血跳字、同一段被多把劍碰到就多次扣血，強化加劍數／範圍／速度／傷害但反彈次數不變，不圍繞主角）；大招天劍（冷卻 20 秒，腳下聚劍意、天劍向上全貫穿到畫面外，不論中間有幾條龍，整條直線上的龍段全部命中，高傷害）。</li>
+              <li><b>修仙劍客</b>：基礎飛劍，抽到「飛劍強化」一次就變寬幅劍氣、每發橫掃 3 段（主目標全傷、另外兩段 15%→22%→30%），強化越多次橫幅越寬、第三次進化大劍氣，多重一樣分裂成多道劍氣（後期彈跳上限 3 次衰減／加傷害保留，唯一基礎進化）；萬劍訣（冷卻 9 秒，手動，天上持續降下大量飛劍）；御劍劍陣（冷卻 13 秒，手動，母劍陣快速飛向怪物最密集處，碰到第一個敵人立刻擴散成 3 個子劍陣，隨後在場上快速斜向移動、碰牆不規則反彈，各自反彈滿 6 次後才消散；每把劍碰到龍段各自斬擊扣血跳字、每把約 1.8 倍攻擊，同一段被多把劍／多個子劍陣碰到就多次扣血，強化加每個子劍陣劍數 3→5 把／範圍／速度／傷害但擴散 3 陣與各自反彈 6 次不變，不圍繞主角；場上沒有敵人時不釋放、不吃冷卻）；大招天劍（冷卻 20 秒，腳下聚劍意、天劍向上全貫穿到畫面外，不論中間有幾條龍，整條直線上的龍段全部命中，每段約 17 倍攻擊）。</li>
             </ul>
           </section>
           <section>
@@ -6273,7 +6910,7 @@ export function App() {
               <li><b>攻擊型</b>：小火龍（🐾30，每 2.2 秒噴火燒密集處一圈）、雷鳥（🐾100＋通關 2 章，每 2.8 秒閃電連鎖多段）。</li>
               <li><b>Buff 型</b>：天竺鼠LULU（免費、開局解鎖，只有光環不會攻擊：攻擊／射速／結算天賦星星小幅提升，升級肉球幣半價；戰鬥中在底部左右跑、偶爾停下吃瓜子）、花精靈（🐾30，光環攻擊＋射速）、石像鬼（🐾100＋通關 2 章，全場龍減速、綠球磁吸、定期護盾）。</li>
               <li><b>均衡型</b>：小機器人（🐾30，常駐射擊＋定期縮短技能冷卻）、貓頭鷹（🐾80＋通關 1 章，俯衝龍頭＋暴擊與天賦星星加成）、岩石巨人（均衡／坦克型，🐾120＋通關 3 章，每 3 秒投石密集處範圍傷害＋命中減速 50%，開局護盾 +1 且定期補盾擋紅球／火球懲罰一次）。</li>
-              <li>裝備一隻上場，固定站在畫面右下角默默自動出手（不跟隨主角、不擋技能鈕；大小與位置固定，主角移動靠近也不縮小不移位、保持不透明；戰鬥中背面待機、出手朝龍播攻擊動作）；LULU 例外，照自己的路線在畫面底部左右跑／吃瓜子，主角移動不影響她的大小與位置（保持不透明）。肉球幣升級至 Lv.30，Lv.4 成長星光／Lv.7 進化光翼／Lv.10 完全體光環／Lv.18 究極體火焰光環（數值跳升）／Lv.30 超究極體雙光環。Lv.18 究極體／Lv.30 超究極體（LULU 除外，她不進化、光環持續成長）：小火龍換熔岩龍形態＋究極技能「火焰激光」（每噴火 4 次後放激光柱，維持 3 秒、每秒跳傷一次共 3 跳）；雷鳥／花精靈／石像鬼／小機器人／貓頭鷹換究極體／超究極體形態，岩石巨人圖待補先以放大＋光效呈現。其他寵物先不做進階攻擊技能、改強化基礎攻擊（雷鳥連鎖跳躍增加＋冷卻縮短，機器人／貓頭鷹／岩石巨人基礎傷害跳升），有輔助招式的 Lv.18 新增進階輔助技能、Lv.30 再強化：花精靈「繁花祝福」（定期光環翻倍＋護盾）、石像鬼「石化凝視」（定期全場減速 50%＋護盾，純輔助無傷害）、小機器人「超頻校準」（每縮短冷卻 4 次後所有技能冷卻大幅縮短）、貓頭鷹「月夜增益」（每俯衝 4 次後數秒攻擊＋暴擊大增）、岩石巨人「大地守護」（每投石 4 次後護盾補滿＋全場減速）。寵物已大幅強化（傷害約 2.2 倍、光環約 2 倍），怪物血量同步調漲 1/3；寵物傷害隨主角攻擊、戰鬥中技能層數／多重／射速與章節成長（對鋼鐵段保留六成傷害），在結算表獨立一列（花精靈與 LULU 列光環增傷份額，火焰激光傷害計入寵物列）。寵物頁可重置投資：全部等級退回 Lv.1、升級肉球幣全額退還，解鎖保留（解鎖費不退）。</li>
+              <li>裝備一隻上場，固定站在畫面右下角默默自動出手（不跟隨主角、不擋技能鈕；大小與位置固定，主角移動靠近也不縮小不移位、保持不透明；戰鬥中背面待機、出手朝龍播攻擊動作）；LULU 例外，照自己的路線在畫面底部左右跑／吃瓜子，主角移動不影響她的大小與位置（保持不透明）。肉球幣升級至 Lv.30，Lv.4 成長星光／Lv.7 進化光翼／Lv.10 完全體光環／Lv.18 究極體火焰光環（數值跳升）／Lv.30 超究極體雙光環。Lv.18 究極體／Lv.30 超究極體（LULU 除外，她不進化、光環持續成長）：小火龍換熔岩龍形態＋究極技能「火焰激光」（每噴火 4 次後放激光柱，維持 3 秒、每秒跳傷一次共 3 跳）；雷鳥／花精靈／石像鬼／小機器人／貓頭鷹換究極體／超究極體形態，岩石巨人圖待補先以放大＋光效呈現。其他寵物先不做進階攻擊技能、改強化基礎攻擊（雷鳥連鎖跳躍增加＋冷卻縮短，機器人／貓頭鷹／岩石巨人基礎傷害跳升），有輔助招式的 Lv.18 新增進階輔助技能、Lv.30 再強化：花精靈「繁花祝福」（定期光環翻倍＋護盾）、石像鬼「石化凝視」（定期全場減速 50%＋護盾，純輔助無傷害）、小機器人「超頻校準」（每縮短冷卻 4 次後所有技能冷卻大幅縮短）、貓頭鷹「月夜增益」（每俯衝 4 次後數秒攻擊＋暴擊大增）、岩石巨人「大地守護」（每投石 4 次後護盾補滿＋全場減速）。寵物已大幅強化（傷害約 2.2 倍、光環約 2 倍），怪物血量現行 x1.125，再依上場寵物等級額外調漲（每等 x0.2，Lv.18 x3.6、Lv.30 x6）；寵物傷害隨主角攻擊、戰鬥中技能層數／多重／射速與章節成長（對鋼鐵段保留六成傷害），在結算表獨立一列（花精靈與 LULU 列光環增傷份額，火焰激光傷害計入寵物列）。寵物頁可重置投資：全部等級退回 Lv.1、升級肉球幣全額退還，解鎖保留（解鎖費不退）。</li>
             </ul>
           </section>
           <section>

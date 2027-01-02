@@ -27,12 +27,155 @@ export interface ClassInfo {
   evolves?: boolean;
 }
 
+/** 獵魔箭 tuning, shared by the engine and every card/description so
+ *  the numbers can never drift apart. Nerfed 2026-12-31 after a real
+ *  run showed 51.6% of total damage over 72 casts (the chase refresh
+ *  never stopped and 36% max-HP + full body damage guaranteed the
+ *  kill): chase rounds capped, base multiplier 1.8x -> 1.6x, %
+ *  bonus cut from 6%/arrow to 3%/arrow, and the % bonus capped per
+ *  arrow at an attack multiple so thick demons/elites cannot be
+ *  melted by % alone. Only 獵魔箭 itself was touched — no other
+ *  skill or shared multiplier changed. */
+export const DEMON_ARROW_SHOTS = 6;
+export const DEMON_ARROW_DMG_MUL = 1.6;
+/** True-damage bonus per arrow, as a fraction of the target's max
+ *  HP (neighbours take half that fraction of their own max HP). */
+export const DEMON_ARROW_PCT = 0.03;
+export const DEMON_ARROW_PCT_PER_LV = 0.006;
+/** Per-arrow cap on the % bonus, as a multiple of current attack
+ *  (neighbours cap at half of this). */
+export const DEMON_ARROW_BONUS_CAP_MUL = 3;
+/** Max chase rounds after the initial cast (initial + 3 chase =
+ *  4 rounds per cooldown cycle at most, then cooldown starts). */
+export const DEMON_ARROW_CHASE_MAX = 3;
+
+/** 御劍劍陣 tuning, shared by the engine and every card/description.
+ *  Reworked 2026-12-31 after a real ch.14 clear showed 1.6% of total
+ *  damage (20.0K over 18 casts): the single roaming array spent most
+ *  of its four wall bounces crossing empty field. Now one mother
+ *  array flies fast at the monster cluster and, on touching the
+ *  first enemy, splits into SWORD_ARRAY_SPLIT_COUNT sub-arrays that
+ *  race diagonally around the field, each dissipating on its own
+ *  SWORD_ARRAY_BOUNCE_MAX-th rebound (a short grace flight after it, so the sixth rebound is seen). Per-sword damage also
+ *  rises 1.35x -> SWORD_ARRAY_DMG_MUL so a cast has real presence
+ *  without rivalling a stacked 萬劍訣. */
+export const SWORD_ARRAY_SPLIT_COUNT = 3;
+export const SWORD_ARRAY_BOUNCE_MAX = 6;
+export const SWORD_ARRAY_DMG_MUL = 1.8;
+
+/** Flat enemy-HP multiplier on top of the pet-era x4/3 curve.
+ *  Raised to 1.5 on 2026-12-31 at the user's call （敵人血量調漲為
+ *  現行 1.5 倍） after clears showed the dragon head never crossing
+ *  midfield and skills (the old 御劍劍陣 at 1.6% of total damage)
+ *  having no stage: thicker segments keep the field full of
+ *  monsters, push the head toward midfield, and let stacked skills
+ *  and ultimates matter. Applies to every segment kind (steel /
+ *  demon / elite multipliers stack on top of this). */
+export const ENEMY_HP_MUL = 1.125;
+
+/** Extra enemy-HP multiplier from the EQUIPPED pet's level, on top of
+ *  ENEMY_HP_MUL (user's call 2027-01-01: 「按照寵物等級額外調漲血量，
+ *  目前寵物 18 等就讓敵人血量 x3.6，以此類推」). Each pet level is
+ *  worth x0.2: Lv.10 -> x2, Lv.18 -> x3.6, Lv.30 -> x6. Floored at
+ *  x1 so a Lv.1-5 pet (or no pet) never makes enemies thinner than
+ *  the current curve — this only ever raises HP, per 「額外調漲」.
+ *  Applies to every segment kind and the demon special stage alike
+ *  (it multiplies the base curve in segmentHp, kind multipliers
+ *  stack on top), and is locked in when the battle starts. */
+export const PET_HP_PER_LV = 0.2;
+export function petHpMul(petLv: number): number {
+  return Math.max(1, (Math.max(0, Math.min(PET_MAX_LV, petLv)) * 2) / 10);
+}
+
+/** Dragon advance-speed compensation for the HP raise: autoplay
+ *  playtests at ENEMY_HP_MUL=1.5 with unchanged speed breached the
+ *  defence at 227/288 (ch.15) and 246/288 (ch.14) even with the
+ *  reworked 御劍劍陣 — thicker segments alone turned the head's
+ *  midfield push into an unstoppable breach. Speed x0.88 keeps the
+ *  pressure well above the old curve (kill rate falls ~1/1.5 while
+ *  feed falls only to 0.88) so the head still reaches midfield and
+ *  the field stays full, but a competent build can clear. */
+export const DRAGON_SPEED_MUL = 0.88;
+
+/** Column ultimates （天劍 / 暴風箭） base damage, as a multiple of
+ *  current attack per segment hit. Raised 13/13.5 -> 17/17.5 with
+ *  the HP raise after playtests showed 天劍 at 0.4-1.9% of total
+ *  damage — the ult had no stage against x1.5 HP. Width also grows
+ *  in the engine (110/100 -> 132/122) so a well-placed column
+ *  catches a full stack of dragon rows. */
+export const ULT_COLUMN_MUL = { swordsman: 17, archer: 17.5 } as const;
+
+
+/** 攻擊強化 card tuning: attack feeds basic shots AND every skill
+ *  (all skill coefficients multiply current attack), so +25% with no
+ *  stack cap was effectively "+25% to everything, forever" — five
+ *  picks tripled total damage and dwarfed single-skill stacking.
+ *  Now +15% per pick, capped at 5 stacks (x2.01 max). */
+export const ATTACK_CARD_PCT = 0.15;
+export const ATTACK_CARD_MAX = 5;
+
+/** 箭雨 tuning (archer skill2 zone), shared by engine and cards.
+ *  Nerfed 2026-12-31 after a ch.10 clear where a rain-stacked build
+ *  dealt 81% of total damage and pinned the dragon at the entrance:
+ *  tick 0.52 -> 0.46, damage layers diminishing +55/47/39/31/23%
+ *  (rain only; see DMG_LAYERS), duration 3+0.7/area ->
+ *  2.8+0.45/area, radius 88+15/area -> 86+12/area, cooldown 9 -> 10s
+ *  with -15%/CD layer (was -18%), one rain zone at a time (recast
+ *  replaces, no overlap stacking), and targeting prefers segments
+ *  already deep in the field (s > 320, same rule as pet targeting)
+ *  so the zone stops camping the spawn entrance. Max-stack rain
+ *  DPS per segment falls from ~49.6x to ~9.4x attack/sec. */
+export const ARROW_RAIN_TICK_MUL = 0.46;
+export const ARROW_RAIN_DUR0 = 2.8;
+export const ARROW_RAIN_DUR_PER_LV = 0.45;
+export const ARROW_RAIN_RAD0 = 86;
+export const ARROW_RAIN_RAD_PER_LV = 12;
+export const ARROW_RAIN_CD_BASE = 0.85;
+export const ARROW_RAIN_MIN_S = 320;
+
+/** Damage-layer diminishing returns (2026-12-31): stacking one
+ *  skill's damage card used to multiply exponentially (x1.65^5 =
+ *  12.2x for skill2), so a single maxed skill late-game out-damaged
+ *  everything else combined (arrow rain 81% of a clear) and the
+ *  dragon never left the entrance. Each successive layer now adds
+ *  less: first layer unchanged (early build feel preserved), max
+ *  stack roughly half the old multiplier, so spreading picks
+ *  across skills — which also feeds 技能集結 — beats single-skill
+ *  stacking and no one skill should pass ~35% of late damage.
+ *  Values are per-layer +% in order; layerMul is the cumulative
+ *  multiplier the engine and cards share. */
+export const DMG_LAYERS = {
+  skill2: [65, 55, 45, 35, 25],
+  rain: [55, 47, 39, 31, 23],
+  ult: [70, 60, 50, 40, 30],
+  extra: [50, 42, 34, 26, 18],
+  skill3: [40, 32, 24, 16],
+} as const;
+export type DmgLayerKind = keyof typeof DMG_LAYERS;
+/** Cumulative damage multiplier at `lv` layers (lv 0 = 1). */
+export function layerMul(kind: DmgLayerKind, lv: number): number {
+  const layers = DMG_LAYERS[kind];
+  let mul = 1;
+  for (let i = 0; i < Math.min(lv, layers.length); i += 1) {
+    mul *= 1 + (layers[i] ?? 0) / 100;
+  }
+  return mul;
+}
+/** +% the NEXT layer adds at current `lv` (0 when capped). */
+export function layerNextPct(kind: DmgLayerKind, lv: number): number {
+  return DMG_LAYERS[kind][lv] ?? 0;
+}
+/** "65/55/45/35/25" style list for card text. */
+export function layerList(kind: DmgLayerKind): string {
+  return DMG_LAYERS[kind].join("/");
+}
+
 export const CLASSES: Record<ClassId, ClassInfo> = {
   archer: {
     id: "archer",
     name: "弓箭手",
     projectile: "箭",
-    desc: "中規中矩，箭速快。貫穿與多重箭成型後清整條龍身，獵魔箭追蹤點殺惡魔與厚血段。",
+    desc: "中規中矩，箭速快。貫穿與多重箭成型後清整條龍身，獵魔箭追蹤點殺惡魔與厚血段，打死就刷新追擊下一隻（最多追擊 3 輪）。",
     attack: 10,
     fireRate: 3.7,
     projectileSpeed: 560,
@@ -40,8 +183,8 @@ export const CLASSES: Record<ClassId, ClassInfo> = {
     color: "#34d399",
     skill2: {
       name: "箭雨",
-      desc: "手動釋放：在怪物最密集的區域降下箭雨，持續數秒範圍傷害",
-      cooldown: 9,
+      desc: "手動釋放：在已深入場內的怪物密集區降下箭雨，持續數秒範圍傷害（同時只能存在一片，重新施放取代舊的；不守入口，龍會推進場內）",
+      cooldown: 10,
     },
     skill3: {
       name: "獵手標記",
@@ -50,12 +193,12 @@ export const CLASSES: Record<ClassId, ClassInfo> = {
     },
     extraSkill: {
       name: "獵魔箭",
-      desc: "自動施放：6 發強力箭依序在腳下法陣出現（每發約 1.8 倍攻擊），集體飛入漩渦異空間，再在鎖定目標旁邊再次出現、全數同時攻擊那隻（逐發跳字）；優先鎖定惡魔段（對惡魔傷害 +50%），沒有惡魔則鎖定血量最高的龍段，無視前排阻擋，打死目標後還沒命中的箭直接換鎖下一個目標（同樣惡魔優先／最高血）；每發額外附加目標最大 HP 6%（6 發合計 36%，外加箭的基礎傷害全數）、左右相鄰段各扣自身最大 HP 3%／發（各合計 18%；只有附加傷害擴散，箭本體單體，附加與本體分開跳字）；強化加傷害／發數",
+      desc: "自動施放：6 發強力箭依序在腳下法陣出現（每發約 1.6 倍攻擊），集體飛入漩渦異空間，再在鎖定目標旁邊再次出現、全數同時攻擊那隻（逐發跳字）；優先鎖定惡魔段（對惡魔傷害 +50%），沒有惡魔則鎖定血量最高的龍段，無視前排阻擋；這一輪打死鎖定目標就刷新追擊——再施放一輪同樣 6 發鎖下一個目標（同樣惡魔優先／最高血），最多追擊 3 輪，某一輪沒打死目標或追擊達上限就進入冷卻（目標被其他傷害打死時，還沒命中的箭換鎖下一個）；每發額外附加目標最大 HP 3%（6 發合計 18%，外加箭的基礎傷害全數；每發附加不超過 3 倍攻擊）、左右相鄰段各扣自身最大 HP 1.5%／發（各合計 9%，每發不超過 1.5 倍攻擊；只有附加傷害擴散，箭本體單體，附加與本體分開跳字）；強化加傷害／發數，追擊輪同樣適用",
       cooldown: 16,
     },
     ult: {
       name: "暴風箭",
-      desc: "手動釋放：腳下聚風成暴，向上全貫穿到畫面外——不論中間有幾條龍，整條直線上的龍段全部命中，巨額傷害",
+      desc: `手動釋放：腳下聚風成暴，向上全貫穿到畫面外——不論中間有幾條龍，整條直線上的龍段全部命中，每段約 ${ULT_COLUMN_MUL.archer} 倍攻擊巨額傷害`,
       cooldown: 20,
     },
   },
@@ -86,7 +229,7 @@ export const CLASSES: Record<ClassId, ClassInfo> = {
     },
     ult: {
       name: "飛行機器人",
-      desc: "手動釋放：召喚兩台飛行機器人，持續一段時間機槍掃射；砲彈命中時小範圍濺射，濺射傷害與直擊相同；每 3 次普攻每台額外射一發貫穿敵人的激光，傷害為普通砲彈 2.5 倍（鋼鐵段擋下），計入大招傷害",
+      desc: "手動釋放：召喚兩台飛行機器人，持續一段時間掃射；每台每次攻擊同時射三發——左、右各一發基礎砲彈（命中時小範圍濺射，濺射傷害與直擊相同），中間一發雷射激光，兩台一次共 6 發，攻擊頻率相同；激光傷害為基礎砲彈 3 倍、無限貫穿（鋼鐵段也擋不住），計入大招傷害",
       cooldown: 26,
     },
   },
@@ -108,12 +251,12 @@ export const CLASSES: Record<ClassId, ClassInfo> = {
     },
     skill3: {
       name: "御劍劍陣",
-      desc: "手動釋放：3 把飛劍結成劍陣，朝怪物最密集處丟出飛入戰場，不規則斜向移動、碰牆反彈，碰牆第 4 次消散；每把劍碰到龍段各自斬擊扣血跳字，同一段被多把劍碰到就多次扣血，不圍繞主角。強化增加劍數（最多 6 把）、劍陣範圍、移動與旋轉速度（反彈次數不變）",
+      desc: `手動釋放：母劍陣快速飛向怪物最密集處，碰到第一個敵人立刻擴散成 ${SWORD_ARRAY_SPLIT_COUNT} 個子劍陣，隨後在場上快速斜向移動、碰牆不規則反彈，各自反彈滿 ${SWORD_ARRAY_BOUNCE_MAX} 次後才消散；每把劍碰到龍段各自斬擊扣血跳字（每把約 ${SWORD_ARRAY_DMG_MUL} 倍攻擊），同一段被多把劍／多個子劍陣碰到就多次扣血，不圍繞主角。強化增加每個子劍陣的劍數（3→5 把）、範圍、移動與旋轉速度（擴散 ${SWORD_ARRAY_SPLIT_COUNT} 陣、各自反彈 ${SWORD_ARRAY_BOUNCE_MAX} 次不變）`,
       cooldown: 13,
     },
     ult: {
       name: "天劍",
-      desc: "手動釋放：腳下聚劍意，天劍向上全貫穿到畫面外——不論中間有幾條龍，整條直線上的龍段全部命中，高傷害（類似暴風箭）",
+      desc: `手動釋放：腳下聚劍意，天劍向上全貫穿到畫面外——不論中間有幾條龍，整條直線上的龍段全部命中，每段約 ${ULT_COLUMN_MUL.swordsman} 倍攻擊高傷害（類似暴風箭）`,
       cooldown: 20,
     },
   },
@@ -208,20 +351,15 @@ export function chapterInfo(chapter: number): ChapterInfo {
 
 /** HP of segment `index` (0 = head): exponential along the chain,
  *  baseHp * 44^t (compact pacing: exponent raised from 40, segment
- *  count cut instead). The head segment is unchanged and at any given
- *  kill count the segment in front of you is THICKER than before
- *  (ch1 kill 100: ~922 HP vs ~703; tail ~7.0K vs ~6.3K) — the run is
- *  shorter because there are fewer segments and you level / cast
- *  faster, not because monsters got weaker, so the head is not eaten
- *  back to the spawn point. Late HP still jumps in multiples on the
- *  same scale as stacked-skill damage growth (skill layers
- *  1.65-1.7x each, set multiplier, burst window): basic attack alone
- *  stalls late, a stacked build bursts through. Monster HP keeps the
- *  x4/3 overall (+1/3) matching the greatly buffed pets. */
-export function segmentHp(chapter: number, index: number, total: number): number {
+ *  count cut instead). Late HP still jumps in multiples on the same
+ *  scale as stacked-skill damage growth: basic attack alone stalls
+ *  late, a stacked build bursts through. Overall factor is the
+ *  pet-era x4/3 times ENEMY_HP_MUL (x1.5 in total), times petHpMul
+ *  for the equipped pet's level (Lv.18 -> a further x3.6). */
+export function segmentHp(chapter: number, index: number, total: number, petLv = 0): number {
   const info = chapterInfo(chapter);
   const t = total <= 1 ? 0 : index / (total - 1);
-  return Math.round(info.baseHp * Math.pow(44, t) * (4 / 3));
+  return Math.round(info.baseHp * Math.pow(44, t) * (4 / 3) * ENEMY_HP_MUL * petHpMul(petLv));
 }
 
 // ---------------------------------------------------------- battle talents
@@ -231,6 +369,8 @@ export interface BattleBuild {
   bounce: number;
   pierce: number;
   attackMul: number;
+  /** 攻擊強化 stacks taken (cap ATTACK_CARD_MAX). */
+  attackLv: number;
   fireRateMul: number;
   critChance: number;
   hasSkill2: boolean;
@@ -271,6 +411,7 @@ export function freshBuild(): BattleBuild {
     bounce: 0,
     pierce: 0,
     attackMul: 1,
+    attackLv: 0,
     fireRateMul: 1,
     critChance: 0,
     hasSkill2: false,
@@ -401,6 +542,14 @@ export interface TalentContext {
 }
 
 export const ULT_PITY_LEVEL = 8;
+/** From this battle level the auto-cast extra skill （獵魔箭 /
+ *  格林機關槍 / 閃電鏈） acquisition card is guaranteed a slot until
+ *  taken. A ch.10 run once never saw the 獵魔箭 card in ~20 picks:
+ *  at blue weight 1.3 in a 16-card pool it is offered only ~19% of
+ *  draws, so a whole run without it happens a few percent of the
+ *  time and reads as "the skill is gone". Acquisition cards also
+ *  weigh more than upgrades/synergies now (see availableTalents). */
+export const EXTRA_PITY_LEVEL = 6;
 
 export function bounceUnlocked(ctx: TalentContext): boolean {
   return (ctx.phase ?? 1) >= BOUNCE_UNLOCK_PHASE
@@ -409,6 +558,7 @@ export function bounceUnlocked(ctx: TalentContext): boolean {
 }
 
 const MAXES: Partial<Record<TalentId, number>> = {
+  attack: ATTACK_CARD_MAX,
   bounce: BOUNCE_MAX,
   pierce: 3,
   firerate: 5,
@@ -464,7 +614,7 @@ function ownedCount(build: BattleBuild, id: TalentId): number {
     case "laststand": return build.lastStand ? 1 : 0;
     case "orbfrenzy": return build.orbFrenzy ? 1 : 0;
     case "classtalent": return build.classTalent ? 1 : 0;
-    case "attack": return 0; // repeatable filler, always available
+    case "attack": return build.attackLv;
   }
 }
 
@@ -474,8 +624,9 @@ export function availableTalents(
   build: BattleBuild, cls: ClassInfo, ctx: TalentContext = {},
 ): TalentCard[] {
   const cards: TalentCard[] = [];
-  /** Seconds with at most one decimal (50 -> "50", 25.6 -> "25.6"). */
-  const sec = (v: number) => (Math.round(v * 10) / 10).toString();
+  /** Seconds with at most two decimals, trimmed (50 -> "50",
+   *  25.6 -> "25.6", 3.25 -> "3.25" for arrow-rain duration). */
+  const sec = (v: number) => (Math.round(v * 100) / 100).toString();
   const push = (
     id: TalentId, title: string, desc: string, tag: string,
     rarity: TalentRarity = "green", weight?: number,
@@ -508,7 +659,12 @@ export function availableTalents(
     );
   }
   push("pierce", "貫穿", `${cls.projectile}可穿透 ${build.pierce + 1} 隻怪再消失（目前 ${build.pierce}；與彈跳共用每發最多額外命中 ${EXTRA_HIT_CAP} 段）`, "貫穿", "blue");
-  push("attack", "攻擊強化", "本局攻擊 +25%", "攻擊");
+  push(
+    "attack",
+    `攻擊強化・${build.attackLv + 1}/${ATTACK_CARD_MAX} 層`,
+    `本局攻擊 +${Math.round(ATTACK_CARD_PCT * 100)}%（目前 x${build.attackMul.toFixed(2)} → x${(build.attackMul * (1 + ATTACK_CARD_PCT)).toFixed(2)}，上限 ${ATTACK_CARD_MAX} 層；攻擊同時提高普攻與所有技能傷害，所以每層比單一技能疊層更全面、幅度較小）`,
+    "攻擊",
+  );
   if (cls.evolves) {
     const lv = build.swordLv;
     push(
@@ -530,19 +686,24 @@ export function availableTalents(
   push("crit", "暴擊", `暴擊率 +12%（暴擊 2 倍傷害，目前 ${Math.round(build.critChance * 100)}%）`, "暴擊");
 
   if (!build.hasSkill2) {
-    push("skill2", `取得技能：${cls.skill2.name}`, `${cls.skill2.desc}（冷卻 ${cls.skill2.cooldown} 秒）`, "第二技能", "blue");
+    push("skill2", `取得技能：${cls.skill2.name}`, `${cls.skill2.desc}（冷卻 ${cls.skill2.cooldown} 秒）`, "第二技能", "blue", 2.2);
   } else {
-    // Damage layers multiply x1.65 in the engine for every class.
-    // Mage cards spell out the meteor's single-hit coefficient
-    // (6.0x base, x1.65/damage layer, +22% additive/area layer).
+    // Damage layers diminish per layer (DMG_LAYERS): skill2
+    // +65/55/45/35/25%, archer arrow rain +55/47/39/31/23%
+    // (sustained zone, gentler). Mage cards spell out the meteor's
+    // single-hit coefficient (6.0x base x layerMul, +22% additive
+    // per area layer).
     const meteorMul = (dmgLv: number) =>
-      6.0 * Math.pow(1.65, dmgLv) * (1 + 0.22 * build.skill2AreaLv);
+      6.0 * layerMul("skill2", dmgLv) * (1 + 0.22 * build.skill2AreaLv);
+    const s2Kind: DmgLayerKind = cls.id === "archer" ? "rain" : "skill2";
     push(
       "skill2dmg",
-      `${cls.skill2.name}・傷害疊層`,
+      `${cls.skill2.name}・傷害疊層 ${build.skill2DmgLv + 1}/5`,
       cls.id === "mage"
-        ? `隕石術單發傷害 +65%（目前約 ${meteorMul(build.skill2DmgLv).toFixed(1)} 倍攻擊 → ${meteorMul(build.skill2DmgLv + 1).toFixed(1)} 倍，可重複疊至 5 層，計入技能集結）`
-        : `${cls.skill2.name}傷害 +65%（可重複疊至 5 層，計入技能集結）`,
+        ? `隕石術單發傷害 +${layerNextPct("skill2", build.skill2DmgLv)}%（目前約 ${meteorMul(build.skill2DmgLv).toFixed(1)} 倍攻擊 → ${meteorMul(build.skill2DmgLv + 1).toFixed(1)} 倍；疊層遞減 +${layerList("skill2")}%，可疊至 5 層，計入技能集結）`
+        : cls.id === "archer"
+          ? `箭雨傷害 +${layerNextPct("rain", build.skill2DmgLv)}%（疊層遞減 +${layerList("rain")}%，可疊至 5 層，計入技能集結；箭雨是持續範圍傷害，疊層比單發技能溫和，避免點高後整場只剩箭雨、怪卡入口）`
+          : `${cls.skill2.name}傷害 +${layerNextPct(s2Kind, build.skill2DmgLv)}%（疊層遞減 +${layerList(s2Kind)}%，可疊至 5 層，計入技能集結）`,
       "技能疊層",
       "gold",
     );
@@ -553,7 +714,9 @@ export function availableTalents(
         ? "手榴彈爆炸範圍 +25%"
         : cls.id === "mage"
           ? `隕石術爆炸半徑 +15（${88 + build.skill2AreaLv * 15} → ${103 + build.skill2AreaLv * 15}）、單發傷害 +22%（範圍層之間加算）`
-          : `${cls.skill2.name}範圍與持續時間增加`,
+          : cls.id === "archer"
+            ? `箭雨半徑 +${ARROW_RAIN_RAD_PER_LV}（${ARROW_RAIN_RAD0 + build.skill2AreaLv * ARROW_RAIN_RAD_PER_LV} → ${ARROW_RAIN_RAD0 + (build.skill2AreaLv + 1) * ARROW_RAIN_RAD_PER_LV}）、持續 +${ARROW_RAIN_DUR_PER_LV} 秒（${sec(ARROW_RAIN_DUR0 + build.skill2AreaLv * ARROW_RAIN_DUR_PER_LV)} 秒 → ${sec(ARROW_RAIN_DUR0 + (build.skill2AreaLv + 1) * ARROW_RAIN_DUR_PER_LV)} 秒，同時只能存在一片）`
+            : `${cls.skill2.name}範圍與持續時間增加`,
       "技能加強",
       "blue",
     );
@@ -562,7 +725,9 @@ export function availableTalents(
       `${cls.skill2.name}・冷卻`,
       cls.id === "mage"
         ? `隕石術冷卻 -18%（${sec(9 * Math.pow(0.82, build.skill2CdLv))} 秒 → ${sec(9 * Math.pow(0.82, build.skill2CdLv + 1))} 秒）`
-        : `${cls.skill2.name}冷卻 -18%`,
+        : cls.id === "archer"
+          ? `箭雨冷卻 -15%（${sec(10 * Math.pow(ARROW_RAIN_CD_BASE, build.skill2CdLv))} 秒 → ${sec(10 * Math.pow(ARROW_RAIN_CD_BASE, build.skill2CdLv + 1))} 秒）`
+          : `${cls.skill2.name}冷卻 -18%`,
       "技能加強",
       "blue",
     );
@@ -572,18 +737,19 @@ export function availableTalents(
     push("ult", `取得大招：${cls.ult.name}`, `${cls.ult.desc}（冷卻 ${cls.ult.cooldown} 秒）`, "大招", "gold", 1.0);
   } else {
     // Mage 星辰殞落 numbers mirror the engine: 2.1x attack per tick,
-    // 8 ticks base (+1 per ult-width layer), x1.7/damage layer,
-    // ~1/3-screen zone (+8% range/width layer), CD 36s x0.8/CD layer.
+    // 8 ticks base (+1 per ult-width layer), damage layers diminish
+    // +70/60/50/40/30% (DMG_LAYERS.ult), ~1/3-screen zone (+8%
+    // range/width layer), CD 36s x0.8/CD layer.
     const starTicks = 8 + build.ultWidthLv;
-    const starTickMul = (dmgLv: number) => 2.1 * Math.pow(1.7, dmgLv);
+    const starTickMul = (dmgLv: number) => 2.1 * layerMul("ult", dmgLv);
     push(
       "ultdmg",
-      `${cls.ult.name}・傷害疊層`,
+      `${cls.ult.name}・傷害疊層 ${build.ultDmgLv + 1}/5`,
       cls.id === "mage"
-        ? `星辰殞落每段傷害 +70%（目前每段約 ${starTickMul(build.ultDmgLv).toFixed(1)} 倍攻擊、${starTicks} 段合計約 ${(starTickMul(build.ultDmgLv) * starTicks).toFixed(1)} 倍 → 每段約 ${starTickMul(build.ultDmgLv + 1).toFixed(1)} 倍、合計約 ${(starTickMul(build.ultDmgLv + 1) * starTicks).toFixed(1)} 倍，可重複疊至 5 層，計入技能集結）`
+        ? `星辰殞落每段傷害 +${layerNextPct("ult", build.ultDmgLv)}%（目前每段約 ${starTickMul(build.ultDmgLv).toFixed(1)} 倍攻擊、${starTicks} 段合計約 ${(starTickMul(build.ultDmgLv) * starTicks).toFixed(1)} 倍 → 每段約 ${starTickMul(build.ultDmgLv + 1).toFixed(1)} 倍、合計約 ${(starTickMul(build.ultDmgLv + 1) * starTicks).toFixed(1)} 倍；疊層遞減 +${layerList("ult")}%，可疊至 5 層，計入技能集結）`
         : cls.id === "gunner"
-          ? `飛行機器人傷害 +70%：普通砲彈與每 3 次普攻的貫穿激光（2.5 倍砲彈）同步提高，可重複疊至 5 層，計入技能集結`
-          : `${cls.ult.name}傷害 +70%（可重複疊至 5 層，計入技能集結）`,
+          ? `飛行機器人傷害 +${layerNextPct("ult", build.ultDmgLv)}%：左右基礎砲彈與中間的無限貫穿激光（3 倍砲彈）同步提高（疊層遞減 +${layerList("ult")}%，可疊至 5 層，計入技能集結）`
+          : `${cls.ult.name}傷害 +${layerNextPct("ult", build.ultDmgLv)}%（疊層遞減 +${layerList("ult")}%，可疊至 5 層，計入技能集結）`,
       "技能疊層",
       "gold",
     );
@@ -621,45 +787,51 @@ export function availableTalents(
         `${cls.extraSkill.desc}（冷卻 ${cls.extraSkill.cooldown} 秒，自動施放）`,
         "技能",
         "blue",
+        2.6,
       );
     } else if (cls.id === "archer") {
-      // 獵魔箭 numbers mirror the engine: each homing arrow 1.8x
-      // attack, x1.5/damage layer, +50% vs demons, plus true damage
-      // of 6% + 1.5%/damage layer of the target's max HP (neighbours
-      // half that fraction of their own max HP); 6 arrows base
-      // +1/up layer, cooldown 16s x0.92/up layer (long CD: the
-      // 36% max-HP strike must not fill the whole field).
-      const arrowMul = (dmgLv: number) => 1.8 * Math.pow(1.5, dmgLv);
-      const pct = (dmgLv: number) => 6 + dmgLv * 1.5;
-      const shots = (upLv: number) => 6 + upLv;
+      // 獵魔箭 numbers mirror the engine (shared DEMON_ARROW_*
+      // constants): each homing arrow 1.6x attack, damage layers
+      // diminish +50/42/34/26/18% (DMG_LAYERS.extra), +50% vs demons, plus true damage of 3% +
+      // 0.6%/damage layer of the target's max HP per arrow, capped
+      // at 3x attack per arrow (neighbours half the fraction of
+      // their own max HP, capped at 1.5x attack); 6 arrows base
+      // +1/up layer, cooldown 16s x0.92/up layer. Chase refresh: a
+      // round that kills its lock recasts at the same shot count
+      // (demon-first / highest-HP), at most DEMON_ARROW_CHASE_MAX
+      // chase rounds — a round that fails to kill, or the chase
+      // cap, starts the cooldown.
+      const arrowMul = (dmgLv: number) => DEMON_ARROW_DMG_MUL * layerMul("extra", dmgLv);
+      const pct = (dmgLv: number) => (DEMON_ARROW_PCT + dmgLv * DEMON_ARROW_PCT_PER_LV) * 100;
+      const shots = (upLv: number) => DEMON_ARROW_SHOTS + upLv;
       const cd = (upLv: number) => 16 * Math.pow(0.92, upLv);
       push(
         "extradmg",
         "獵魔箭・傷害",
-        `每發箭傷害 +50%（目前每發約 ${arrowMul(build.extraDmgLv).toFixed(2)} 倍攻擊 → ${arrowMul(build.extraDmgLv + 1).toFixed(2)} 倍，打惡魔再 +50%，全數同時命中目標）、附加最大 HP 傷害每發 ${pct(build.extraDmgLv).toFixed(1)}% → ${pct(build.extraDmgLv + 1).toFixed(1)}%（${shots(build.extraUpLv)} 發合計 ${(pct(build.extraDmgLv) * shots(build.extraUpLv)).toFixed(0)}% → ${(pct(build.extraDmgLv + 1) * shots(build.extraUpLv)).toFixed(0)}%；左右鄰段各每發 ${(pct(build.extraDmgLv) / 2).toFixed(2)}% → ${(pct(build.extraDmgLv + 1) / 2).toFixed(2)}%，各合計 ${(pct(build.extraDmgLv) / 2 * shots(build.extraUpLv)).toFixed(0)}% → ${(pct(build.extraDmgLv + 1) / 2 * shots(build.extraUpLv)).toFixed(0)}%），可重複疊至 5 層，計入技能集結`,
+        `每發箭傷害 +${layerNextPct("extra", build.extraDmgLv)}%（疊層遞減 +${layerList("extra")}%，目前每發約 ${arrowMul(build.extraDmgLv).toFixed(2)} 倍攻擊 → ${arrowMul(build.extraDmgLv + 1).toFixed(2)} 倍，打惡魔再 +50%，全數同時命中目標）、附加最大 HP 傷害每發 ${pct(build.extraDmgLv).toFixed(1)}% → ${pct(build.extraDmgLv + 1).toFixed(1)}%（${shots(build.extraUpLv)} 發合計 ${(pct(build.extraDmgLv) * shots(build.extraUpLv)).toFixed(0)}% → ${(pct(build.extraDmgLv + 1) * shots(build.extraUpLv)).toFixed(0)}%，每發附加不超過 ${DEMON_ARROW_BONUS_CAP_MUL} 倍攻擊；左右鄰段各每發 ${(pct(build.extraDmgLv) / 2).toFixed(2)}% → ${(pct(build.extraDmgLv + 1) / 2).toFixed(2)}%，各合計 ${(pct(build.extraDmgLv) / 2 * shots(build.extraUpLv)).toFixed(0)}% → ${(pct(build.extraDmgLv + 1) / 2 * shots(build.extraUpLv)).toFixed(0)}%，每發不超過 ${DEMON_ARROW_BONUS_CAP_MUL / 2} 倍攻擊），可重複疊至 5 層，計入技能集結，打死目標刷新追擊的每一輪同樣適用（最多追擊 ${DEMON_ARROW_CHASE_MAX} 輪）`,
         "技能加強",
         "blue",
       );
       push(
         "extraup",
         "獵魔箭・連段",
-        `齊射多 1 發（${shots(build.extraUpLv)} 發 → ${shots(build.extraUpLv + 1)} 發，附加最大 HP 合計同步增加：目標 ${(pct(build.extraDmgLv) * shots(build.extraUpLv)).toFixed(0)}% → ${(pct(build.extraDmgLv) * shots(build.extraUpLv + 1)).toFixed(0)}%、左右鄰段各 ${(pct(build.extraDmgLv) / 2 * shots(build.extraUpLv)).toFixed(0)}% → ${(pct(build.extraDmgLv) / 2 * shots(build.extraUpLv + 1)).toFixed(0)}%）、冷卻 -8%（${sec(cd(build.extraUpLv))} 秒 → ${sec(cd(build.extraUpLv + 1))} 秒）`,
+        `齊射多 1 發（${shots(build.extraUpLv)} 發 → ${shots(build.extraUpLv + 1)} 發，附加最大 HP 合計同步增加：目標 ${(pct(build.extraDmgLv) * shots(build.extraUpLv)).toFixed(0)}% → ${(pct(build.extraDmgLv) * shots(build.extraUpLv + 1)).toFixed(0)}%、左右鄰段各 ${(pct(build.extraDmgLv) / 2 * shots(build.extraUpLv)).toFixed(0)}% → ${(pct(build.extraDmgLv) / 2 * shots(build.extraUpLv + 1)).toFixed(0)}%，每發附加仍不超過 ${DEMON_ARROW_BONUS_CAP_MUL} 倍攻擊；打死目標刷新追擊的每一輪同樣 ${shots(build.extraUpLv + 1)} 發，最多追擊 ${DEMON_ARROW_CHASE_MAX} 輪）、冷卻 -8%（${sec(cd(build.extraUpLv))} 秒 → ${sec(cd(build.extraUpLv + 1))} 秒，沒打死目標或追擊達上限的那輪結束後才開始冷卻）`,
         "技能加強",
         "blue",
       );
     } else if (cls.id === "gunner") {
       // 格林機關槍 numbers mirror the engine: each bullet 0.7x
-      // attack, x1.5/damage layer, pierce 1; duration 3.6s +0.6s/up
+      // attack, damage layers diminish +50/42/34/26/18%, pierce 1; duration 3.6s +0.6s/up
       // layer, barrage width 116px +22px/up layer (about 3-5
       // segments across), cooldown 12s x0.92/up layer.
-      const bulletMul = (dmgLv: number) => 0.7 * Math.pow(1.5, dmgLv);
+      const bulletMul = (dmgLv: number) => 0.7 * layerMul("extra", dmgLv);
       const dur = (upLv: number) => 3.6 + upLv * 0.6;
       const width = (upLv: number) => 116 + upLv * 22;
       const cd = (upLv: number) => 12 * Math.pow(0.92, upLv);
       push(
         "extradmg",
         "格林機關槍・傷害",
-        `每發子彈傷害 +50%（目前每發約 ${bulletMul(build.extraDmgLv).toFixed(2)} 倍攻擊 → ${bulletMul(build.extraDmgLv + 1).toFixed(2)} 倍，可重複疊至 5 層，計入技能集結）`,
+        `每發子彈傷害 +${layerNextPct("extra", build.extraDmgLv)}%（疊層遞減 +${layerList("extra")}%，目前每發約 ${bulletMul(build.extraDmgLv).toFixed(2)} 倍攻擊 → ${bulletMul(build.extraDmgLv + 1).toFixed(2)} 倍，可重複疊至 5 層，計入技能集結）`,
         "技能加強",
         "blue",
       );
@@ -671,19 +843,19 @@ export function availableTalents(
         "blue",
       );
     } else {
-      push("extradmg", `${cls.extraSkill.name}・傷害`, `${cls.extraSkill.name}傷害 +50%`, "技能加強", "blue");
+      push("extradmg", `${cls.extraSkill.name}・傷害`, `${cls.extraSkill.name}傷害 +${layerNextPct("extra", build.extraDmgLv)}%（疊層遞減 +${layerList("extra")}%，可疊至 5 層）`, "技能加強", "blue");
       push("extraup", `${cls.extraSkill.name}・冷卻`, `${cls.extraSkill.name}冷卻 -20%`, "技能加強", "blue");
     }
   }
   if (!build.hasSkill3) {
-    push("skill3", `取得新技能：${cls.skill3.name}`, cls.skill3.desc, "新技能", "blue");
+    push("skill3", `取得新技能：${cls.skill3.name}`, cls.skill3.desc, "新技能", "blue", 2.2);
   } else {
     push(
       "skill3up",
       `${cls.skill3.name}・強化`,
       cls.id === "swordsman"
-        ? `御劍劍陣強化：飛劍變多（3→6 把）、劍陣範圍更大、移動與旋轉更快、斬擊 +40%，冷卻 -15%（朝怪物密集處丟、碰牆第 4 次消散不變，目前 Lv.${build.skill3Lv}）`
-        : `${cls.skill3.name}效果 +40%、冷卻 -15%（目前 Lv.${build.skill3Lv}）`,
+        ? `御劍劍陣強化：每個子劍陣飛劍變多（3→5 把）、劍陣範圍更大、移動與旋轉更快、每把斬擊 +${layerNextPct("skill3", build.skill3Lv)}%（目前每把約 ${(SWORD_ARRAY_DMG_MUL * layerMul("skill3", build.skill3Lv)).toFixed(2)} 倍攻擊 → ${(SWORD_ARRAY_DMG_MUL * layerMul("skill3", build.skill3Lv + 1)).toFixed(2)} 倍，疊層遞減 +${layerList("skill3")}%，上限 4 層），冷卻 -15%（母陣碰第一個敵人擴散 ${SWORD_ARRAY_SPLIT_COUNT} 陣、子陣各自反彈滿 ${SWORD_ARRAY_BOUNCE_MAX} 次後消散不變，目前 Lv.${build.skill3Lv}）`
+        : `${cls.skill3.name}效果 +${layerNextPct("skill3", build.skill3Lv)}%（疊層遞減 +${layerList("skill3")}%，上限 4 層）、冷卻 -15%（目前 Lv.${build.skill3Lv}）`,
       "技能加強",
       "blue",
     );
@@ -709,12 +881,28 @@ export function availableTalents(
   };
   const [ctTitle, ctDesc] = classCard[cls.id];
   push("classtalent", ctTitle, ctDesc, "職業質變", "gold", 0.65);
+  // Safety net: 攻擊強化 used to be the infinite filler that kept
+  // the pool non-empty; now that it caps at ATTACK_CARD_MAX, a
+  // hypothetical all-capped build would draw zero cards and stall
+  // the level-up overlay. Talent capacity (~80) far exceeds picks
+  // per run (~20), so this only fires in a degenerate build.
+  if (cards.length === 0) {
+    cards.push({
+      id: "attack",
+      title: "攻擊強化・額外",
+      desc: `本局攻擊 +${Math.round(ATTACK_CARD_PCT * 100)}%（天賦已全滿時的填充卡）`,
+      tag: "攻擊",
+      rarity: "green",
+    });
+  }
   return cards;
 }
 
 /** Draw 3 distinct cards, weighted by rarity (gold rarest). From
- *  battle level ULT_PITY_LEVEL the ult card is guaranteed a slot
- *  until taken, so a run never misses its ult to gold rarity. */
+ *  battle level EXTRA_PITY_LEVEL the extra-skill acquisition card
+ *  and from ULT_PITY_LEVEL the ult card are each guaranteed a slot
+ *  until taken, so a run never misses its core skills to pool
+ *  dilution (both can be guaranteed in the same draw). */
 export function drawTalents(
   build: BattleBuild,
   cls: ClassInfo,
@@ -739,9 +927,20 @@ export function drawTalents(
     const [card] = pool.splice(idx, 1);
     if (card) picked.push(card);
   }
-  if ((ctx.battleLv ?? 0) >= ULT_PITY_LEVEL && !picked.some((c) => c.id === "ult")) {
-    const ult = pool.find((c) => c.id === "ult");
-    if (ult && picked.length > 0) picked[picked.length - 1] = ult;
+  const pityIds: TalentId[] = [];
+  if ((ctx.battleLv ?? 0) >= EXTRA_PITY_LEVEL) pityIds.push("extra");
+  if ((ctx.battleLv ?? 0) >= ULT_PITY_LEVEL) pityIds.push("ult");
+  for (const pid of pityIds) {
+    if (picked.some((c) => c.id === pid)) continue;
+    const card = pool.find((c) => c.id === pid);
+    if (!card) continue;
+    // Replace the last slot that is not itself a pity card.
+    for (let j = picked.length - 1; j >= 0; j -= 1) {
+      if (!pityIds.includes(picked[j]?.id as TalentId)) {
+        picked[j] = card;
+        break;
+      }
+    }
   }
   return picked;
 }
@@ -752,7 +951,10 @@ export function applyTalent(build: BattleBuild, id: TalentId): BattleBuild {
     case "multi": b.projectiles = Math.min(4, b.projectiles + 1); break;
     case "bounce": b.bounce = Math.min(BOUNCE_MAX, b.bounce + 1); break;
     case "pierce": b.pierce = Math.min(3, b.pierce + 1); break;
-    case "attack": b.attackMul *= 1.25; break;
+    case "attack":
+      b.attackMul *= 1 + ATTACK_CARD_PCT;
+      b.attackLv += 1;
+      break;
     case "firerate": b.fireRateMul *= 1.18; break;
     case "crit": b.critChance = Math.min(0.6, b.critChance + 0.12); break;
     case "skill2": b.hasSkill2 = true; break;
